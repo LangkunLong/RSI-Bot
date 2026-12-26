@@ -506,15 +506,20 @@ def _request(
         "evidence_id": last["evidence_id"] if last_probe is not None else last["outcome_evidence_id"],
         "hypothesis_outcome": last["hypothesis_outcome"],
     }
+    is_probe = phase == "continuous_probe"
     fields = {
         "phase": phase, "experiment_contract": m1.CONTINUOUS_CONTRACT, "turn": turn, "probe_slot": slot,
         "instruction": (
-            "Propose one legal field change to a listed measured parent. Probe only settled history."
-            if phase == "continuous_probe" else
-            "Commit KEEP (incumbent), ADOPT (one eligible measured policy), or ABSTAIN (no new entries). "
-            "KEEP reenables incumbent entries. Exits and committed next-open orders remain active. "
-            "Cite shown evidence and predict against continuing the previous policy and entry permission. "
-            "An unchanged effective action has no distinct directional counterfactual."
+            "Follow this phase and response schema over general researcher notes. Copy supplied hashes exactly. "
+            + (
+                "Copy a listed measured parent hash and propose exactly one allowed field value different from "
+                "that parent's value. Session values are JSON integers; volume_multiplier is a JSON number. "
+                "Probe only settled history. An already measured policy is a duplicate, not a new measurement."
+                if is_probe else
+                "Commit KEEP with the incumbent policy hash, ADOPT with an eligible measured policy hash and its "
+                "probe evidence ID, or ABSTAIN with a null policy_hash. KEEP enables incumbent entries; ABSTAIN "
+                "disables new entries. Exits and committed next-open orders remain active."
+            )
         ),
         "settled_account": settled,
         "diagnostic_scope": (
@@ -533,10 +538,25 @@ def _request(
         "measured_policies": cards,
         "hypothesis_contract": {
             **m1.HYPOTHESIS_CONTRACT,
+            "test": (
+                "Predict the signed change from the cited measured parent to the candidate on the settled window. "
+                if is_probe else
+                "Predict the signed change next window against continuing the incumbent policy and entry permission. "
+            ) + "The change must meet minimum_effect in both cost scenarios.",
+            "minimum_effect": (
+                "Use a finite positive fraction at most 1 for CAGR/drawdown (0.01 means one percentage point), "
+                "or a whole closed_trades count from 1 to 1000."
+                + ("" if is_probe else
+                   " Use 0 only if both policy and entry permission stay unchanged: KEEP when entries are enabled "
+                   "or ABSTAIN when entries are already disabled. This is inconclusive, with no directional grading.")
+            ),
+            "rationale": (
+                "A short, nonblank rationale is enough. Fit the full response within 8 KiB and 2048 output tokens."
+            ),
             "feedback": (
-                "When sequential_feedback exists, cite its evidence_id and echo its hypothesis_outcome verdict. "
-                "Use the prior experiment or committed decision as evidence, not as your new prediction. "
-                "Retaining or abstaining is valid."
+                "Cite a nonempty list of unique evidence IDs copied from evidence_ids. When sequential_feedback "
+                "exists, include its evidence_id and copy its hypothesis_outcome verdict exactly into prior_verdict; "
+                "otherwise use null. Use the prior result as evidence, not as your new prediction."
             ),
         },
         "allowed_changes": {k: list(v) for k, v in m1.STRATEGY_GRAMMAR.items()},
@@ -589,16 +609,24 @@ def _choice(raw: object, request: dict[str, Any], probes: list[dict[str, Any]]) 
         or len(set(evidence)) != len(evidence) or not set(evidence) <= set(request["evidence_ids"])
     ):
         raise m1.InvalidWorkerOutput("choice cites evidence outside the revealed decision context")
-    m1._validate_prediction(raw["prediction"], request.get("sequential_feedback"), evidence)
     action, key = raw["action"], raw["policy_hash"]
-    incumbent = request["incumbent_policy_hash"]
-    if (action == "KEEP" and key == incumbent) or (action == "ABSTAIN" and key is None):
-        return action, PolicySpec(**request["measured_policies"][incumbent])
-    if action == "ADOPT":
+    incumbent_hash = request["incumbent_policy_hash"]
+    incumbent = PolicySpec(**request["measured_policies"][incumbent_hash])
+    chosen = None
+    if (action == "KEEP" and key == incumbent_hash) or (action == "ABSTAIN" and key is None):
+        chosen = incumbent
+    elif action == "ADOPT":
         for probe in probes:
             if probe.get("policy_hash") == key and probe.get("eligible") and probe["evidence_id"] in evidence:
-                return action, PolicySpec(**probe["policy"])
-    raise m1.InvalidWorkerOutput("choice is not a keep, abstention, or cited eligible measured policy")
+                chosen = PolicySpec(**probe["policy"])
+                break
+    if chosen is None:
+        raise m1.InvalidWorkerOutput("choice is not a keep, abstention, or cited eligible measured policy")
+    unchanged = chosen == incumbent and (action != "ABSTAIN") == request["incumbent_entries_enabled"]
+    m1._validate_prediction(
+        raw["prediction"], request.get("sequential_feedback"), evidence, continuous=True, unchanged=unchanged,
+    )
+    return action, chosen
 
 
 def run_replay(

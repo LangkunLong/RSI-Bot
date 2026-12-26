@@ -278,7 +278,10 @@ def validate_strategy_proposal(
         raise InvalidWorkerOutput("proposal cites evidence not supplied in the request")
     prediction = value["prediction"]
     if "hypothesis_contract" in context:
-        _validate_prediction(prediction, context.get("sequential_feedback"), evidence_ids)
+        _validate_prediction(
+            prediction, context.get("sequential_feedback"), evidence_ids,
+            continuous=context.get("experiment_contract") == CONTINUOUS_CONTRACT,
+        )
     elif not isinstance(prediction, str) or not 1 <= len(prediction) <= 1000:
         raise InvalidWorkerOutput("proposal prediction must contain 1–1000 characters")
     values = dict(current)
@@ -303,18 +306,27 @@ def _resolve_sequential_action(
         return parent, None, str(exc)
 
 
-def _validate_prediction(prediction: object, feedback: dict | None, evidence_ids: list[str]) -> None:
+def _validate_prediction(
+    prediction: object, feedback: dict | None, evidence_ids: list[str], *,
+    continuous: bool = False, unchanged: bool = False,
+) -> None:
     required = {"rationale", "metric", "direction", "minimum_effect", "prior_verdict"}
     if not isinstance(prediction, dict) or set(prediction) != required:
         raise InvalidWorkerOutput("hypothesis must specify a rationale, metric, direction, effect and prior verdict")
     rationale, metric, direction, effect, prior_verdict = (
         prediction[key] for key in ("rationale", "metric", "direction", "minimum_effect", "prior_verdict")
     )
+    # Continuous text is bounded by the full native response rather than by the legacy field cap.
+    if continuous and (not isinstance(rationale, str) or not rationale.strip()):
+        raise InvalidWorkerOutput("continuous hypothesis rationale must be nonblank")
     if (
-        not isinstance(rationale, str) or not 1 <= len(rationale.strip()) <= HYPOTHESIS_RATIONALE_CHARACTERS
+        (not continuous and (
+            not isinstance(rationale, str) or not 1 <= len(rationale.strip()) <= HYPOTHESIS_RATIONALE_CHARACTERS
+        ))
         or not isinstance(metric, str) or metric not in HYPOTHESIS_METRICS
         or direction not in ("increase", "decrease")
-        or type(effect) not in (int, float) or not 0 < effect <= 1000
+        or type(effect) not in (int, float) or not 0 <= effect <= 1000
+        or (effect == 0 and not (continuous and unchanged))
         or (metric == "closed_trades" and not float(effect).is_integer())
         or (metric != "closed_trades" and effect > 1)
     ):

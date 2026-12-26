@@ -315,6 +315,94 @@ def test_native_run_uses_21_receipts_causal_prefix_and_continuous_account(
     assert len(journal.read("dispatch_intent")) == 21
 
 
+@pytest.mark.parametrize("fault", [None, "blank", "oversize", "wrong_verdict", "wrong_evidence"])
+def test_native_response_contract_preserves_long_probe_and_unchanged_keep(
+    custody_fixture, tmp_path, monkeypatch, fault,
+):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    posts = []
+    raw = []
+    long_rationales = tuple(("Volume gate evidence and testable hypothesis. " * 60)[:n] for n in (2143, 1384))
+    approved = native.APPROVAL
+
+    def handle(http_request):
+        if http_request.method == "GET":
+            return httpx.Response(200, json=_catalog(approved))
+        payload = json.loads(http_request.content)
+        posts.append(payload)
+        request = json.loads(payload["messages"][1]["content"])["request"]
+        result = _worker_result(request, len(posts))
+        response = result["response"]
+        prediction = response["prediction"]
+        schema = payload["response_format"]["json_schema"]["schema"]["properties"]
+        hypothesis = request["hypothesis_contract"]
+        assert schema["prediction"]["properties"]["minimum_effect"] == {"type": "number"}
+        assert "8 KiB and 2048 output tokens" in hypothesis["rationale"]
+        assert "nonempty list of unique evidence IDs" in hypothesis["feedback"]
+        if request["phase"] == "continuous_probe":
+            assert "0 only" not in hypothesis["minimum_effect"]
+            assert "measured parent" in hypothesis["test"]
+            response["changes"] = {"volume_multiplier": 1.0}
+            prediction["rationale"] = long_rationales[request["probe_slot"] - 1]
+            if fault == "oversize":
+                prediction["rationale"] = "x" * m1.MAX_RESPONSE_BYTES
+        else:
+            assert "0 only if both policy and entry permission stay unchanged" in hypothesis["minimum_effect"]
+            assert "continuing the incumbent policy and entry permission" in hypothesis["test"]
+            assert "ABSTAIN with a null policy_hash" in request["instruction"]
+            prediction.update(rationale="Continue the incumbent without changing entry permission.", minimum_effect=0)
+            if fault == "blank":
+                prediction["rationale"] = " \n\t"
+            elif fault == "wrong_verdict":
+                prediction["prior_verdict"] = None
+            elif fault == "wrong_evidence":
+                response["evidence_ids"].append("window:8:settled")
+        raw.append(json.dumps(response))
+        return httpx.Response(200, json={
+            "id": result["provider_response_id"], "model": approved["model"], "provider": "KT",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 600, "cost": 0.001},
+            "choices": [{"finish_reason": "stop", "message": {"content": raw[-1]}}],
+        })
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: _HTTPX_CLIENT(**kw, transport=httpx.MockTransport(handle)))
+    if fault:
+        message = "failed.*no retry" if fault == "oversize" else "invalid continuous choice"
+        with pytest.raises(m1.CampaignBlocked, match=message):
+            _run(custody_fixture, output, custody, plan)
+        log = m1.CampaignJournal(output)
+        expected = 1 if fault == "oversize" else 3
+        assert len(posts) == len(log.read("dispatch_intent")) == expected
+        assert not log.read("continuous_committed")
+        assert len(log.read("continuous_settled")) == 1
+        if fault == "oversize":
+            assert log.read("worker_settled")[0]["payload"]["result"]["status"] == "response_too_large"
+        else:
+            reason = log.read("continuous_blocked_choice")[0]["payload"]["reason"]
+            assert {"blank": "nonblank", "wrong_verdict": "prior hypothesis verdict",
+                    "wrong_evidence": "outside the revealed"}[fault] in reason
+        return
+
+    result = _run(custody_fixture, output, custody, plan)
+    log = m1.CampaignJournal(output)
+    assert len(posts) == len(log.read("continuous_worker_receipt")) == 21
+    probes = [event["payload"] for event in log.read("continuous_probe")]
+    assert [probe["status"] for probe in probes] == ["measured", "duplicate"] * 7
+    assert probes[0]["change"] == {"field": "volume_multiplier", "from": 1.5, "to": 1.0}
+    assert probes[0]["prediction"]["rationale"] == long_rationales[0]
+    assert probes[0]["policy_hash"] == probes[1]["policy_hash"]
+    for event, content in zip(log.read("worker_settled"), raw, strict=True):
+        settled = event["payload"]["result"]
+        assert settled["response_text"] == content
+        assert settled["response"] == json.loads(content)
+    assert [row["choice"]["action"] for row in result["commitments"]] == ["KEEP"] * 7
+    assert all(row["choice"]["prediction"]["minimum_effect"] == 0 for row in result["commitments"])
+    assert [row["previous_prediction_outcome"] for row in result["settlements"][1:]] == [
+        {"verdict": "inconclusive", "signed_effects": {}, "reason": "unchanged_action"},
+    ] * 7
+
+
 def test_different_future_prefix_does_not_change_prior_native_requests(custody_fixture, tmp_path, monkeypatch):
     corpus, artifact, _, prepare = custody_fixture
     # Exercise packet packing near the maximum researcher and prediction sizes.
@@ -334,6 +422,7 @@ def test_different_future_prefix_does_not_change_prior_native_requests(custody_f
     # Rebuild the previous approved plan with its own exact lock.
     requests = []
     truncated = []
+    rationale = "Fixture rationale " + "調" * 1200
 
     # Inspect the actual strict-schema HTTP wire envelope, still fully offline.
     import httpx
@@ -376,7 +465,7 @@ def test_different_future_prefix_does_not_change_prior_native_requests(custody_f
             entry for entry in (*request["prior_decisions"], *request["probes"]) if entry.get("rationale_truncated")
         )
         response = _worker_result(request, len(requests))
-        response["response"]["prediction"]["rationale"] = "Fixture rationale " + "調" * 970
+        response["response"]["prediction"]["rationale"] = rationale
         return httpx.Response(200, json={
             "id": response["provider_response_id"], "model": approved["model"], "provider": "KT",
             "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.001},
@@ -394,6 +483,12 @@ def test_different_future_prefix_does_not_change_prior_native_requests(custody_f
     second = _run(custody_fixture, tmp_path / "output-b", after, plan_b)
     assert len(prior) == len(requests) == 21
     assert truncated and all(len(row["prediction"]["rationale"].encode()) <= 256 for row in truncated)
+    for label in ("output-a", "output-b"):
+        journal = m1.CampaignJournal(tmp_path / label)
+        assert all(
+            event["payload"]["result"]["response"]["prediction"]["rationale"] == rationale
+            for event in journal.read("worker_settled")
+        )
     assert prior == requests and first["commitments"] == second["commitments"]
     assert first["settlements"][:-1] == second["settlements"][:-1]
     assert first["settlements"][-1]["input_prefix_sha256"] != second["settlements"][-1]["input_prefix_sha256"]

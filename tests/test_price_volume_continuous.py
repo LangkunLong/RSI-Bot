@@ -628,6 +628,68 @@ def test_returned_metered_worker_failure_blocks_and_does_not_retry(tmp_path, rep
     assert len(journal.read("dispatch_intent")) == 1
 
 
+@pytest.mark.parametrize(("action", "turn"), [("ADOPT", 0), ("ABSTAIN", 0), ("KEEP", 1)])
+def test_changed_effective_action_rejects_zero_threshold(tmp_path, replay_fixture, action, turn):
+    from core import price_volume_agents as m1
+
+    output, run = _runner(tmp_path, replay_fixture)
+
+    def worker(_agent, request, **_kwargs):
+        result = _scripted(request)
+        if request["phase"] == "continuous_commit":
+            response = result["response"]
+            if request["turn"] == turn:
+                if action == "ADOPT":
+                    assert response["action"] == "ADOPT"
+                else:
+                    response.update(action=action, policy_hash=request["incumbent_policy_hash"] if turn else None)
+                assert request["incumbent_entries_enabled"] == (turn == 0)
+                response["prediction"]["minimum_effect"] = 0
+            else:
+                assert request["turn"] == 0
+                response.update(action="ABSTAIN", policy_hash=None)
+        return result
+
+    with pytest.raises(m1.CampaignBlocked, match="invalid continuous choice") as error:
+        run(worker=worker)
+    assert isinstance(error.value.__cause__, m1.InvalidWorkerOutput)
+    assert "positive threshold" in str(error.value.__cause__)
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("continuous_committed")) == turn
+    assert len(journal.read("continuous_settled")) == turn + 1
+    assert len(journal.read("dispatch_intent")) == 3 * (turn + 1)
+
+
+@pytest.mark.parametrize(("metric", "threshold"), [
+    ("cagr", False), ("cagr", "0"), ("cagr", float("nan")), ("cagr", float("inf")), ("cagr", -0.01),
+    ("cagr", 1.01), ("max_drawdown", 2), ("closed_trades", 0.5), ("closed_trades", 1001),
+])
+def test_unchanged_continuous_prediction_still_rejects_invalid_threshold(metric, threshold):
+    from core import price_volume_agents as m1
+
+    with pytest.raises(m1.InvalidWorkerOutput, match="positive threshold"):
+        m1._validate_prediction({
+            "rationale": "Keep the incumbent.", "metric": metric, "direction": "increase",
+            "minimum_effect": threshold, "prior_verdict": None,
+        }, None, ["settled"], continuous=True, unchanged=True)
+
+
+
+def test_prediction_contract_changes_are_continuous_only():
+    from core import price_volume_agents as m1
+
+    prediction = {
+        "rationale": "a" * (m1.HYPOTHESIS_RATIONALE_CHARACTERS + 1), "metric": "cagr",
+        "direction": "increase", "minimum_effect": 0.01, "prior_verdict": None,
+    }
+    m1._validate_prediction(prediction, None, ["settled"], continuous=True)
+    with pytest.raises(m1.InvalidWorkerOutput):
+        m1._validate_prediction(prediction, None, ["settled"])
+    prediction.update(rationale="A real change needs a testable prediction.", minimum_effect=0)
+    with pytest.raises(m1.InvalidWorkerOutput, match="positive threshold"):
+        m1._validate_prediction(prediction, None, ["settled"], continuous=True)
+
+
 def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixture):
     from core import price_volume_agents as m1
     from core.selection.continuous import _evaluate, _window_metrics
@@ -647,7 +709,9 @@ def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixtu
             result["response"].update(
                 action=action, policy_hash=None if action == "ABSTAIN" else request["incumbent_policy_hash"],
             )
-            if turn == 2:
+            if turn in (1, 4):
+                result["response"]["prediction"]["minimum_effect"] = 0
+            elif turn == 2:
                 result["response"]["prediction"]["minimum_effect"] = 1e-13
         return result
 
