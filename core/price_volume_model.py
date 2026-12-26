@@ -104,6 +104,24 @@ def _openrouter_key() -> str:
     return primary or alternate
 
 
+def _native_catalog_decimal(value: object) -> Decimal:
+    """Parse a nonnegative catalog price without accepting rounded floats."""
+    # Use JSON decimal syntax, not Decimal's permissive parser. Native
+    # catalog floats are decoded directly into exact Decimal values.
+    if type(value) not in (str, int, Decimal) or (
+        isinstance(value, str)
+        and not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value)
+    ):
+        raise ValueError("invalid native catalog price")
+    try:
+        price = Decimal(value)
+    except InvalidOperation:
+        raise ValueError("invalid native catalog price") from None
+    if not price.is_finite() or price.is_signed():
+        raise ValueError("native catalog price must be finite and nonnegative")
+    return price
+
+
 def _openrouter_route(
     endpoint_catalog: dict[str, Any], approval: dict[str, Any], *, require_zero_request_fee: bool = False,
 ) -> str:
@@ -126,29 +144,24 @@ def _openrouter_route(
         raise ValueError("the approved route context or completion envelope changed")
     pricing = route["pricing"]
     for key, cap in (("prompt", "input_usd_per_million"), ("completion", "output_usd_per_million")):
-        price = Decimal(pricing[key]) * 1_000_000
-        if not price.is_finite() or not 0 <= price <= Decimal(approval[cap]):
-            raise ValueError("the approved route price exceeds its reservation")
+        if require_zero_request_fee:
+            # Scale the approved per-million decimal by adjusting its exponent.
+            # Multiplication/division/scaleb can round under the active Decimal
+            # context; direct per-token comparison preserves infinitesimal overages.
+            limit = _native_catalog_decimal(approval[cap]).as_tuple()
+            per_token_limit = Decimal((limit.sign, limit.digits, limit.exponent - 6))
+            if _native_catalog_decimal(pricing[key]) > per_token_limit:
+                raise ValueError("the approved route price exceeds its reservation")
+        else:
+            # Preserve the existing, separately approved historical lane.
+            price = Decimal(pricing[key]) * 1_000_000
+            if not price.is_finite() or not 0 <= price <= Decimal(approval[cap]):
+                raise ValueError("the approved route price exceeds its reservation")
     # OpenRouter's pricing contract omits optional flat request fees when
     # there is no charge; max_price.request=0 accepts the omitted field.
     # https://openrouter.ai/docs/guides/routing/provider-selection
-    if require_zero_request_fee and "request" in pricing:
-        raw_fee = pricing["request"]
-        # Use the JSON decimal grammar, not Decimal's permissive parser
-        # (which accepts malformed underscores and whitespace). Native
-        # catalog floats are decoded as exact Decimal values, never binary
-        # floats that could underflow a positive fee to zero.
-        if type(raw_fee) not in (str, int, Decimal) or (
-            isinstance(raw_fee, str)
-            and not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", raw_fee)
-        ):
-            raise ValueError("invalid native per-request fee")
-        try:
-            fee = Decimal(raw_fee)
-        except InvalidOperation:
-            raise ValueError("invalid native per-request fee") from None
-        if not fee.is_finite() or fee != 0 or fee.is_signed():
-            raise ValueError("native per-request fee must be zero")
+    if require_zero_request_fee and "request" in pricing and _native_catalog_decimal(pricing["request"]) != 0:
+        raise ValueError("native per-request fee must be zero")
     return route["provider_name"]
 
 

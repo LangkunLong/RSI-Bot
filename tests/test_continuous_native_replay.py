@@ -521,7 +521,11 @@ def test_native_transport_pins_route_without_live_network(tmp_path, monkeypatch,
     "request_fee_positive", "request_fee_negative", "request_fee_invalid",
     "request_fee_nonfinite", "request_fee_null", "request_fee_bool",
     "request_fee_underscore", "request_fee_tiny_numeric", "request_fee_whitespace", "post_connect",
-    "success", "success_zero_fee", "success_numeric_zero_fee",
+    *(
+        f"token_{side}_{fault}" for side in ("prompt", "completion")
+        for fault in ("false", "null", "underscore", "negative", "nonfinite", "overround", "overround_raw")
+    ),
+    "success", "success_zero_fee", "success_numeric_zero_fee", "success_at_token_cap", "success_raw_token_cap",
 ])
 def test_managed_catalog_precedes_intent_and_post(custody_fixture, tmp_path, monkeypatch, fault):
     import httpx
@@ -564,6 +568,29 @@ def test_managed_catalog_precedes_intent_and_post(custody_fixture, tmp_path, mon
                 catalog = _catalog(approved)
                 if fault == "bad_price":
                     catalog["data"]["endpoints"][0]["pricing"]["prompt"] = "0.000001"
+                pricing = catalog["data"]["endpoints"][0]["pricing"]
+                caps = {"prompt": "0.00000035", "completion": "0.000009"}
+                if fault.startswith("token_"):
+                    _, side, problem = fault.split("_", 2)
+                    overage = caps[side] + "0" * 30 + "1"
+                    if problem == "overround_raw":
+                        pricing[side] = "overcap-placeholder"
+                        return httpx.Response(
+                            200, content=json.dumps(catalog).replace('"overcap-placeholder"', overage),
+                        )
+                    pricing[side] = {
+                        "false": False, "null": None, "underscore": "0_0", "negative": "-0.00000000001",
+                        "nonfinite": "NaN", "overround": overage,
+                    }[problem]
+                if fault == "success_at_token_cap":
+                    pricing.update(caps)
+                if fault == "success_raw_token_cap":
+                    pricing.update(prompt="prompt-cap-placeholder", completion="completion-cap-placeholder")
+                    return httpx.Response(
+                        200, content=json.dumps(catalog)
+                        .replace('"prompt-cap-placeholder"', caps["prompt"])
+                        .replace('"completion-cap-placeholder"', caps["completion"]),
+                    )
                 request_fees = {
                     "request_fee_positive": "0.001", "request_fee_negative": "-0.001",
                     "request_fee_invalid": "not-numeric", "request_fee_nonfinite": "NaN",
@@ -602,14 +629,15 @@ def test_managed_catalog_precedes_intent_and_post(custody_fixture, tmp_path, mon
         return "fixture-not-a-credential"
 
     monkeypatch.setattr(price_volume_model, "_openrouter_key", key)
-    if fault in ("success", "success_zero_fee", "success_numeric_zero_fee"):
+    if fault in ("success", "success_zero_fee", "success_numeric_zero_fee", "success_at_token_cap",
+                 "success_raw_token_cap"):
         assert _run(custody_fixture, output, custody, plan)["metering"]["settled_dispatches"] == 21
         assert methods == ["GET", "POST"] * 21 and clients == [["GET", "POST"]] * 21
     else:
         with pytest.raises(m1.CampaignBlocked) as exc:
             _run(custody_fixture, output, custody, plan)
         journal = m1.CampaignJournal(output)
-        if fault in ("missing_key", "catalog_connect", "bad_price", "catalog_redirect") or fault.startswith("request_fee_"):
+        if fault in ("missing_key", "catalog_connect", "bad_price", "catalog_redirect") or fault.startswith(("request_fee_", "token_")):
             assert methods == ([] if fault == "missing_key" else ["GET"])
             assert "preflight stage=" in str(exc.value) and "sensitive fixture detail" not in str(exc.value)
             assert not journal.read("dispatch_intent") and not journal.read("reserved")
