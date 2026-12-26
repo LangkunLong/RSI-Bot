@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import subprocess
 import sys
@@ -187,6 +188,7 @@ def _locked_inputs(custody: Path, artifact: Path, output: Path):
         },
         max_provider_cost_usd=APPROVAL["total_usd"],
         final_call_reservation=price_volume_model.budget_reservation(APPROVAL, plan["max_dispatches"] - 1),
+        transport_policy=dict(price_volume_model.NATIVE_TRANSPORT_POLICY),
         transport_versions={name: version(name) for name in ("httpx", "httpcore", "anyio", "h11", "certifi")},
     )
     plan["plan_sha256"] = m1.content_hash(plan)
@@ -224,10 +226,39 @@ def run_replay(output: Path, *, custody: Path, artifact: Path, scratch: Path, ap
             raise m1.CampaignBlocked("registered prefix changed during reveal")
         return data
 
-    return continuous._run_locked(
-        output, plan, warmup, windows, researcher, approved_plan_sha256,
-        reveal, price_volume_model.invoke_openrouter, scratch, APPROVAL, before_dispatch=check_source,
-    )
+    # The existing controller calls this hook before writing any reservation or
+    # dispatch intent. A catalog failure therefore cannot become a paid attempt.
+    # Retain that exact client through the durable sibling claim and POST.
+    with ExitStack() as transport:
+        prepared = None
+
+        def before_dispatch(call_id, agent, request):
+            nonlocal prepared
+            check_source()
+            prepared = transport.enter_context(price_volume_model.prepare_native_openrouter(
+                APPROVAL, agent=agent, request=request, call_id=call_id, source=plan["source"],
+                plan_sha256=plan["plan_sha256"], reasoning_effort=plan["route"]["reasoning_effort"],
+            ))
+            check_source()
+
+        def worker(agent, request, *, runtime, worker_dir):
+            nonlocal prepared
+            try:
+                check_source()
+                return price_volume_model.invoke_openrouter(
+                    agent, request, runtime={
+                        **runtime, "native_transport": prepared, "native_source": plan["source"],
+                        "native_plan_sha256": plan["plan_sha256"],
+                    }, worker_dir=worker_dir,
+                )
+            finally:
+                prepared = None
+                transport.close()
+
+        return continuous._run_locked(
+            output, plan, warmup, windows, researcher, approved_plan_sha256,
+            reveal, worker, scratch, APPROVAL, before_dispatch=before_dispatch,
+        )
 
 
 def main():

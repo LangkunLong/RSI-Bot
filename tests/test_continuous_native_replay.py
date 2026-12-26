@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
+import httpx
 import pytest
 
 from core import price_volume_agents as m1
@@ -13,9 +14,30 @@ from core.price_volume_episodes import ResearcherArtifact
 from core.price_volume_research import PolicySpec, load_existing_data
 from scripts import continuous_research_replay as native
 
+_HTTPX_CLIENT = httpx.AsyncClient
+
+
+def _catalog(approved):
+    return {"data": {"id": approved["model"], "endpoints": [{
+        "tag": approved["endpoint"], "name": f"KT | {approved['model_snapshot']}", "provider_name": "KT",
+        "supported_parameters": ["max_tokens", "response_format", "structured_outputs", "reasoning"],
+        "context_length": approved["input_tokens_per_call"], "max_completion_tokens": 4096,
+        "pricing": {"prompt": "0.00000030", "completion": "0.000008"},
+    }]}}
+
 
 @pytest.fixture
 def custody_fixture(tmp_path, research_bundle_factory, monkeypatch):
+    # The native preflight is real code even when the paid worker is scripted.
+    # Never let a fixture use a real network client or environment credential.
+    def catalog_only(request):
+        assert request.method == "GET" and "authorization" not in request.headers
+        return httpx.Response(200, json=_catalog(native.APPROVAL))
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: _HTTPX_CLIENT(**kwargs, transport=httpx.MockTransport(catalog_only)),
+    )
+    monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
     corpus = research_bundle_factory(tmp_path / "synthetic", end="2021-02-05")
     sessions = load_existing_data(corpus)["sessions"]
     quarters = tuple((sessions[i], sessions[i + 1], 2) for i in range(200, 216, 2))
@@ -85,6 +107,13 @@ def test_native_plan_rejects_unapproved_source_artifact_and_mutated_bundle(
     monkeypatch.setattr(price_volume_model, "invoke_openrouter", lambda *a, **kw: pytest.fail("unexpected dispatch"))
     with pytest.raises(m1.CampaignBlocked, match="separately approved canonical plan"):
         _run(custody_fixture, output, custody, plan, digest="0" * 64)
+    with monkeypatch.context() as patch:
+        patch.setattr(price_volume_model, "NATIVE_TRANSPORT_POLICY", {
+            **price_volume_model.NATIVE_TRANSPORT_POLICY, "trust_env": False,
+        })
+        patch.setattr(price_volume_model, "prepare_native_openrouter", lambda *a: pytest.fail("unapproved preflight"))
+        with pytest.raises(m1.CampaignBlocked, match="separately approved canonical plan"):
+            _run(custody_fixture, output, custody, plan)
     with monkeypatch.context() as patch:
         patch.setattr(native, "_source", lambda: {"commit": "0" * 40, "tree": "d" * 40})
         with pytest.raises(m1.CampaignBlocked, match="exact source"):
@@ -354,7 +383,7 @@ def test_different_future_prefix_does_not_change_prior_native_requests(custody_f
             "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(response["response"], ensure_ascii=False)}}],
         })
 
-    client = httpx.AsyncClient
+    client = _HTTPX_CLIENT
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(handle)))
     monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
     with monkeypatch.context() as patch:
@@ -449,23 +478,247 @@ def test_native_transport_pins_route_without_live_network(tmp_path, monkeypatch,
             "choices": [{"finish_reason": "stop", "message": {"content": '{"action":"KEEP"}'}}],
         })
 
-    client = httpx.AsyncClient
+    client = _HTTPX_CLIENT
 
     def stub_client(**kwargs):
-        assert kwargs["trust_env"] is False
+        assert kwargs["trust_env"] is True and kwargs["verify"] is True
+        assert kwargs["follow_redirects"] is False
+        assert kwargs["base_url"] == "https://openrouter.ai/api/v1/"
+        assert "proxy" not in kwargs and "proxies" not in kwargs
         return client(**kwargs, transport=httpx.MockTransport(handle))
 
     monkeypatch.setattr(httpx, "AsyncClient", stub_client)
     monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
-    result = price_volume_model.invoke_openrouter(
-        m1.BASELINE_AGENT, {"phase": "continuous_commit"},
-        runtime={"approval": approved, "reasoning_effort": "medium"}, worker_dir=tmp_path,
-    )
+
+    binding = _native_binding()
+
+    def invoke(prepared):
+        return price_volume_model.invoke_openrouter(
+            binding["agent"], binding["request"], runtime=_native_runtime(prepared, binding, approved),
+            worker_dir=tmp_path,
+        )
+
+    # The native worker cannot generate without a fresh attestation.
+    assert invoke(None)["stage"] == "pre_post" and not seen
+    if fault == "catalog":
+        with pytest.raises(m1.CampaignBlocked, match="stage=catalog method=GET"):
+            with price_volume_model.prepare_native_openrouter(approved, **binding):
+                pytest.fail("invalid catalog reached generation")
+        assert seen == methods
+        return
+    with price_volume_model.prepare_native_openrouter(approved, **binding) as prepared:
+        result = invoke(prepared)
+        assert invoke(prepared)["stage"] == "pre_post"  # never retransmit on a reused attestation
     assert result["status"] == status and seen == methods
     if status == "complete":
         assert result["response_model"] == (model if fault == "alias" else snapshot)
         assert result["provider_response_id"] == "fixture" and result["provider_cost_usd"] == "0.001"
         assert (result["route"], result["catalog_attested_snapshot"], result["provider"]) == (route, snapshot, "KT")
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_key", "catalog_connect", "bad_price", "catalog_redirect",
+    "request_fee_positive", "request_fee_negative", "request_fee_invalid",
+    "request_fee_nonfinite", "request_fee_null", "request_fee_bool",
+    "request_fee_underscore", "request_fee_tiny_numeric", "request_fee_whitespace", "post_connect",
+    "success", "success_zero_fee", "success_numeric_zero_fee",
+])
+def test_managed_catalog_precedes_intent_and_post(custody_fixture, tmp_path, monkeypatch, fault):
+    import httpx
+
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    claim = Path(plan["paid_execution"]["claim"]) / "once.jsonl"
+    approved = native.APPROVAL
+    methods = []
+    clients = []
+    actual_client = _HTTPX_CLIENT
+    assert plan["transport_policy"] == {
+        "base_url": "https://openrouter.ai/api/v1/", "trust_env": True, "verify": True, "follow_redirects": False,
+    }
+
+    def client(**kwargs):
+        # The platform's approved environment-aware route works; direct does not.
+        managed = kwargs.get("trust_env", True)
+        local_methods = []
+        clients.append(local_methods)
+
+        def handle(request):
+            methods.append(request.method)
+            local_methods.append(request.method)
+            journal = m1.CampaignJournal(output)
+            if not managed:
+                raise httpx.ConnectError("direct egress unavailable", request=request)
+            if request.method == "GET":
+                assert kwargs["verify"] is True and kwargs["follow_redirects"] is False
+                assert "proxy" not in kwargs and "proxies" not in kwargs
+                assert "authorization" not in request.headers
+                assert len(journal.read("dispatch_intent")) == (len(methods) - 1) // 2
+                assert len(journal.read("reserved")) == (len(methods) - 1) // 2
+                assert len(claim.read_bytes().splitlines()) == (len(methods) - 1) // 2 + 1
+                if fault == "catalog_connect":
+                    raise httpx.ConnectError("sensitive fixture detail", request=request)
+                if fault == "catalog_redirect":
+                    return httpx.Response(302, headers={"location": "https://unauthorized.invalid/"})
+                catalog = _catalog(approved)
+                if fault == "bad_price":
+                    catalog["data"]["endpoints"][0]["pricing"]["prompt"] = "0.000001"
+                request_fees = {
+                    "request_fee_positive": "0.001", "request_fee_negative": "-0.001",
+                    "request_fee_invalid": "not-numeric", "request_fee_nonfinite": "NaN",
+                    "request_fee_null": None, "request_fee_bool": False, "success_zero_fee": "0",
+                    "request_fee_underscore": "0_0", "request_fee_whitespace": " 0 ",
+                    "success_numeric_zero_fee": 0.0,
+                }
+                if fault == "request_fee_tiny_numeric":
+                    catalog["data"]["endpoints"][0]["pricing"]["request"] = "tiny-fee-placeholder"
+                    return httpx.Response(
+                        200, content=json.dumps(catalog).replace('"tiny-fee-placeholder"', "1e-999"),
+                    )
+                if fault in request_fees:
+                    catalog["data"]["endpoints"][0]["pricing"]["request"] = request_fees[fault]
+                return httpx.Response(200, json=catalog)
+            assert request.method == "POST" and local_methods == ["GET", "POST"]
+            assert len(journal.read("dispatch_intent")) == len(methods) // 2
+            assert len(claim.read_bytes().splitlines()) == len(methods) // 2 + 1
+            if fault == "post_connect":
+                raise httpx.ConnectError("sensitive fixture detail", request=request)
+            envelope = json.loads(json.loads(request.content)["messages"][1]["content"])
+            result = _worker_result(envelope["request"], len(methods) // 2)
+            return httpx.Response(200, json={
+                "id": result["provider_response_id"], "model": approved["model"], "provider": "KT",
+                "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.001},
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result["response"])}}],
+            })
+
+        return actual_client(**kwargs, transport=httpx.MockTransport(handle))
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+
+    def key():
+        if fault == "missing_key":
+            raise ValueError("sensitive fixture detail")
+        return "fixture-not-a-credential"
+
+    monkeypatch.setattr(price_volume_model, "_openrouter_key", key)
+    if fault in ("success", "success_zero_fee", "success_numeric_zero_fee"):
+        assert _run(custody_fixture, output, custody, plan)["metering"]["settled_dispatches"] == 21
+        assert methods == ["GET", "POST"] * 21 and clients == [["GET", "POST"]] * 21
+    else:
+        with pytest.raises(m1.CampaignBlocked) as exc:
+            _run(custody_fixture, output, custody, plan)
+        journal = m1.CampaignJournal(output)
+        if fault in ("missing_key", "catalog_connect", "bad_price", "catalog_redirect") or fault.startswith("request_fee_"):
+            assert methods == ([] if fault == "missing_key" else ["GET"])
+            assert "preflight stage=" in str(exc.value) and "sensitive fixture detail" not in str(exc.value)
+            assert not journal.read("dispatch_intent") and not journal.read("reserved")
+            assert not journal.read("worker_settled") and len(claim.read_bytes().splitlines()) == 1
+        else:
+            assert methods == ["GET", "POST"] and len(journal.read("dispatch_intent")) == 1
+            assert len(claim.read_bytes().splitlines()) == 2
+            failure = journal.read("worker_settled")[0]["payload"]["result"]
+            assert failure["stage"] == "generation" and failure["http_method"] == "POST"
+            assert failure["error_type"] == "ConnectError" and failure["usage"] is None
+            assert "sensitive fixture detail" not in json.dumps(failure)
+            with pytest.raises(m1.CampaignBlocked):
+                _run(custody_fixture, output, custody, plan)
+            assert methods == ["GET", "POST"]
+
+
+def _native_binding():
+    return {
+        "agent": m1.BASELINE_AGENT, "request": {"phase": "continuous_commit", "turn": 0},
+        "call_id": "window:0:choice", "source": {"commit": "c" * 40, "tree": "d" * 40},
+        "plan_sha256": "e" * 64, "reasoning_effort": "medium",
+    }
+
+
+def _native_runtime(prepared, binding, approval=native.APPROVAL):
+    return {
+        "approval": approval, "native_transport": prepared, "reasoning_effort": binding["reasoning_effort"],
+        "native_call_id": binding["call_id"], "native_source": binding["source"],
+        "native_plan_sha256": binding["plan_sha256"],
+    }
+
+
+def test_native_attestation_rejects_swapped_dispatch_context(tmp_path, monkeypatch):
+    methods = []
+
+    def handle(request):
+        methods.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json=_catalog(native.APPROVAL))
+        return httpx.Response(200, json={
+            "id": "fixture", "model": native.APPROVAL["model"], "provider": "KT",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.001},
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"action":"KEEP"}'}}],
+        })
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: _HTTPX_CLIENT(**kwargs, transport=httpx.MockTransport(handle)),
+    )
+    monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
+    intended = _native_binding()
+    with price_volume_model.prepare_native_openrouter(native.APPROVAL, **intended) as prepared:
+        def invoke(binding):
+            return price_volume_model.invoke_openrouter(
+                binding["agent"], binding["request"], runtime=_native_runtime(prepared, binding),
+                worker_dir=tmp_path,
+            )
+
+        for field, value in (
+            ("request", {**intended["request"], "turn": 1}),
+            ("request", {**intended["request"], "phase": "research"}),
+            ("request", {"turn": 0}),
+            ("request", {"phase": ["continuous_commit"]}),
+            ("agent", {**intended["agent"], "instruction": "different agent"}),
+            ("call_id", "window:1:choice"),
+            ("source", {"commit": "a" * 40, "tree": "b" * 40}),
+            ("plan_sha256", "f" * 64),
+            ("reasoning_effort", "high"),
+        ):
+            result = invoke({**intended, field: value})
+            assert result.get("stage") == "pre_post" and result.get("error_type") == "ValueError"
+            assert methods == ["GET"]
+        assert invoke(intended)["status"] == "complete"
+        assert invoke(intended)["stage"] == "pre_post"
+    assert methods == ["GET", "POST"]
+    # An authentic historical runtime (no native markers) still follows its
+    # established catalog/POST route. Only an inconsistent native lane blocks.
+    legacy = price_volume_model.invoke_openrouter(
+        m1.BASELINE_AGENT, {"phase": "research"},
+        runtime={"approval": native.APPROVAL, "reasoning_effort": "medium"}, worker_dir=tmp_path,
+    )
+    assert legacy["status"] == "complete" and methods == ["GET", "POST", "GET", "POST"]
+
+
+def test_native_unusable_attestation_never_posts(tmp_path, monkeypatch):
+    methods = []
+
+    def catalog_only(request):
+        methods.append(request.method)
+        assert request.method == "GET"
+        return httpx.Response(200, json=_catalog(native.APPROVAL))
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: _HTTPX_CLIENT(**kwargs, transport=httpx.MockTransport(catalog_only)),
+    )
+    monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
+    binding = _native_binding()
+    with price_volume_model.prepare_native_openrouter(native.APPROVAL, **binding) as prepared:
+        result = price_volume_model.invoke_openrouter(
+            binding["agent"], binding["request"],
+            runtime=_native_runtime(prepared, binding, {**native.APPROVAL, "total_usd": "9"}), worker_dir=tmp_path,
+        )
+        assert result["stage"] == "pre_post" and result["error_type"] == "ValueError"
+        prepared.started -= native.APPROVAL["seconds_per_call"]
+        result = price_volume_model.invoke_openrouter(
+            binding["agent"], binding["request"],
+            runtime=_native_runtime(prepared, binding), worker_dir=tmp_path,
+        )
+        assert result["stage"] == "pre_post" and result["status"] == "timeout"
+    assert methods == ["GET"]
 
 
 def test_tight_budget_stops_before_call_22_or_approval_of_20_only():
