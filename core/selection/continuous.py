@@ -323,10 +323,13 @@ class _Tape:
             self.journal, call_id=call_id, request=request, agent=agent, worker=detached_worker,
             runtime={
                 **runtime, "worker_dir_factory": lambda: mkdtemp(dir=scratch),
-                **({"approval": self.approval} if self.approval is not None else {}),
+                **({"approval": self.approval, "native_call_id": call_id} if self.approval is not None else {}),
                 "cleanup_worker_dirs": True,
             },
-            comparison_limit=limit, before_dispatch=self.before_dispatch,
+            comparison_limit=limit,
+            before_dispatch=(
+                None if self.before_dispatch is None else lambda: self.before_dispatch(call_id, agent, request)
+            ),
         )
         # A durable, metered return is not necessarily a successful response.
         if result.get("status") != "complete":

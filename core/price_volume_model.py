@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass, field
 import json
 import os
 import re
@@ -102,7 +104,27 @@ def _openrouter_key() -> str:
     return primary or alternate
 
 
-def _openrouter_route(endpoint_catalog: dict[str, Any], approval: dict[str, Any]) -> str:
+def _native_catalog_decimal(value: object) -> Decimal:
+    """Parse a nonnegative catalog price without accepting rounded floats."""
+    # Use JSON decimal syntax, not Decimal's permissive parser. Native
+    # catalog floats are decoded directly into exact Decimal values.
+    if type(value) not in (str, int, Decimal) or (
+        isinstance(value, str)
+        and not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value)
+    ):
+        raise ValueError("invalid native catalog price")
+    try:
+        price = Decimal(value)
+    except InvalidOperation:
+        raise ValueError("invalid native catalog price") from None
+    if not price.is_finite() or price.is_signed():
+        raise ValueError("native catalog price must be finite and nonnegative")
+    return price
+
+
+def _openrouter_route(
+    endpoint_catalog: dict[str, Any], approval: dict[str, Any], *, require_zero_request_fee: bool = False,
+) -> str:
     data = endpoint_catalog["data"]
     routes = [entry for entry in data["endpoints"] if entry.get("tag") == approval["endpoint"]]
     if data["id"] != approval["model"] or len(routes) != 1:
@@ -122,9 +144,24 @@ def _openrouter_route(endpoint_catalog: dict[str, Any], approval: dict[str, Any]
         raise ValueError("the approved route context or completion envelope changed")
     pricing = route["pricing"]
     for key, cap in (("prompt", "input_usd_per_million"), ("completion", "output_usd_per_million")):
-        price = Decimal(pricing[key]) * 1_000_000
-        if not price.is_finite() or not 0 <= price <= Decimal(approval[cap]):
-            raise ValueError("the approved route price exceeds its reservation")
+        if require_zero_request_fee:
+            # Scale the approved per-million decimal by adjusting its exponent.
+            # Multiplication/division/scaleb can round under the active Decimal
+            # context; direct per-token comparison preserves infinitesimal overages.
+            limit = _native_catalog_decimal(approval[cap]).as_tuple()
+            per_token_limit = Decimal((limit.sign, limit.digits, limit.exponent - 6))
+            if _native_catalog_decimal(pricing[key]) > per_token_limit:
+                raise ValueError("the approved route price exceeds its reservation")
+        else:
+            # Preserve the existing, separately approved historical lane.
+            price = Decimal(pricing[key]) * 1_000_000
+            if not price.is_finite() or not 0 <= price <= Decimal(approval[cap]):
+                raise ValueError("the approved route price exceeds its reservation")
+    # OpenRouter's pricing contract omits optional flat request fees when
+    # there is no charge; max_price.request=0 accepts the omitted field.
+    # https://openrouter.ai/docs/guides/routing/provider-selection
+    if require_zero_request_fee and "request" in pricing and _native_catalog_decimal(pricing["request"]) != 0:
+        raise ValueError("native per-request fee must be zero")
     return route["provider_name"]
 
 
@@ -150,137 +187,284 @@ def _openrouter_schema(request: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
+# The native lane uses the existing platform-managed HTTPX environment (as
+# the historical lane does), never model/caller-supplied URLs or proxy options.
+NATIVE_TRANSPORT_POLICY = {
+    "base_url": "https://openrouter.ai/api/v1/",
+    "trust_env": True,
+    "verify": True,
+    "follow_redirects": False,
+}
+
+
+@dataclass(repr=False)
+class _NativeOpenRouter:
+    runner: asyncio.Runner
+    client: Any
+    provider: str
+    approval_sha256: str
+    dispatch_sha256: str
+    started: float
+    key: str = field(repr=False)
+    consumed: bool = False
+
+
+def _native_dispatch_digest(
+    agent, request, *, call_id: str, source: dict[str, Any], plan_sha256: str, reasoning_effort: str,
+) -> str:
+    from core.price_volume_agents import content_hash
+
+    if (
+        not isinstance(call_id, str) or not call_id or not isinstance(source, dict) or not source
+        or not isinstance(plan_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_sha256)
+        or reasoning_effort != "medium"
+    ):
+        raise ValueError("invalid native dispatch identity")
+    return content_hash({
+        "agent": agent, "request": request, "call_id": call_id, "source": source,
+        "plan_sha256": plan_sha256, "reasoning_effort": reasoning_effort,
+    })
+
+
+@contextmanager
+def prepare_native_openrouter(
+    approval: dict[str, Any], *, agent, request, call_id: str, source: dict[str, Any],
+    plan_sha256: str, reasoning_effort: str,
+):
+    """Attest the route before any paid intent; hold the same client for POST."""
+    import httpx
+
+    from core.price_volume_agents import CampaignBlocked, content_hash
+
+    started = monotonic()
+    seconds = approval["seconds_per_call"]
+    client = None
+    stage, method = "dispatch_identity", "none"
+    with asyncio.Runner() as runner:
+        try:
+            try:
+                dispatch_sha256 = _native_dispatch_digest(
+                    agent, request, call_id=call_id, source=source, plan_sha256=plan_sha256,
+                    reasoning_effort=reasoning_effort,
+                )
+                stage = "key_presence"
+                key = _openrouter_key()
+                stage, method = "catalog", "GET"
+                if approval.get("provider") != "openrouter" or not re.fullmatch(
+                    r"[a-z0-9.-]+/[a-z0-9.-]+", approval["model"]
+                ):
+                    raise ValueError("invalid approved catalog model")
+                # Keep TLS and redirect checks enabled; only the managed environment
+                # supplies its approved proxy/CA settings. No credentials on GET.
+                client = httpx.AsyncClient(timeout=seconds, **NATIVE_TRANSPORT_POLICY)
+
+                async def attest():
+                    catalog = await client.get(f"models/{approval['model']}/endpoints")
+                    catalog.raise_for_status()
+                    return _openrouter_route(
+                        catalog.json(parse_float=Decimal), approval, require_zero_request_fee=True,
+                    )
+
+                provider = runner.run(asyncio.wait_for(attest(), timeout=seconds - (monotonic() - started)))
+                if not isinstance(provider, str) or not provider:
+                    raise ValueError("the verified OpenRouter route lacks a provider identity")
+                if monotonic() - started >= seconds:
+                    raise TimeoutError
+            except Exception as exc:
+                # Never expose exception text, raw URL, auth header or payload.
+                status = f" http_status={exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else ""
+                raise CampaignBlocked(
+                    f"native transport preflight stage={stage} method={method} error={type(exc).__name__}{status}"
+                ) from None
+
+            prepared = _NativeOpenRouter(
+                runner, client, provider, content_hash(approval), dispatch_sha256, started, key,
+            )
+            yield prepared
+        finally:
+            if client is not None and not client.is_closed:
+                try:
+                    # Normally the bounded native worker closes its own client.
+                    # This fallback also closes an unused/failed preflight.
+                    remaining = max(0.001, seconds - (monotonic() - started))
+                    runner.run(asyncio.wait_for(client.aclose(), timeout=remaining))
+                except Exception as exc:
+                    raise CampaignBlocked(
+                        f"native transport stage=close method=none error={type(exc).__name__}"
+                    ) from None
+
+
 def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     """Make one tool-free request on an exact OpenRouter route with no paid fallback."""
     import httpx
 
-    from core.price_volume_agents import MAX_RESPONSE_BYTES, canonical_json_bytes
+    from core.price_volume_agents import MAX_RESPONSE_BYTES, canonical_json_bytes, content_hash
 
     approval = runtime["approval"]
     seconds = approval["seconds_per_call"]
     started = monotonic()
-    native = request.get("phase") in {"continuous_probe", "continuous_commit"}
+    # Lane identity belongs to the trusted controller, not to a potentially
+    # altered phase in the outbound envelope. A native runtime cannot fall
+    # through to the legacy catalog/POST path merely by changing its phase.
+    phase = request.get("phase") if isinstance(request, dict) else None
+    native_phase = isinstance(phase, str) and phase in {"continuous_probe", "continuous_commit"}
+    native_context = any(key in runtime for key in (
+        "native_transport", "native_call_id", "native_source", "native_plan_sha256",
+    ))
+    native = native_context or native_phase
+
+    prepared = runtime.get("native_transport") if native else None
+    stage, method = "pre_post", "none"
+
+    async def generate(client, provider, key):
+        nonlocal stage, method
+        stage, method = "generation", "POST"
+        response = await client.post(
+            "chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": approval["model"],
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Act as a trading-strategy researcher. Apply the supplied agent instruction "
+                            "and notes to the request. Follow the fixed experiment contract and response "
+                            "schema. Return a single structured response using only the supplied evidence. "
+                            "Set prior_verdict to JSON null unless sequential_feedback supplies a verdict, "
+                            "in which case copy that verdict and cite its evidence_id. Write CAGR and "
+                            "drawdown thresholds as fractions, where 0.01 means one percentage point. "
+                            "Use only reported figures and describe untested mechanisms as hypotheses."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": canonical_json_bytes({"agent": agent, "request": request}).decode("utf-8"),
+                    },
+                ],
+                "provider": {
+                    "only": [approval["endpoint"]],
+                    "allow_fallbacks": False,
+                    "require_parameters": True,
+                    "max_price": {
+                        "prompt": float(approval["input_usd_per_million"]),
+                        "completion": float(approval["output_usd_per_million"]),
+                        "request": 0,
+                    },
+                },
+                "response_format": {"type": "json_schema", "json_schema": {
+                    "name": "m1_research_response", "strict": True, "schema": _openrouter_schema(request),
+                }},
+                "reasoning": {"effort": runtime["reasoning_effort"], "exclude": True},
+                "max_tokens": approval["output_tokens_per_call"],
+                "usage": {"include": True},
+                "tools": [],
+                "plugins": [],
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        result = {
+            "status": "worker_failed", "usage": None,
+            "provider_response_id": payload.get("id"), "provider": payload.get("provider"),
+        }
+        accepted_models = {approval["model"], approval.get("model_snapshot", approval["model"])}
+        if payload.get("model") not in accepted_models or payload.get("provider") != provider:
+            return {**result, "provider_reason": "unexpected_model_or_provider"}
+        if native:
+            result.update(
+                route=approval["endpoint"], catalog_attested_snapshot=approval.get("model_snapshot"),
+                response_model=payload["model"],
+            )
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return {**result, "provider_reason": "missing_usage"}
+        details = usage.get("prompt_tokens_details") or {}
+        input_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        cached = details.get("cached_tokens", 0)
+        if (
+            type(input_tokens) is not int or input_tokens < 0
+            or type(output_tokens) is not int or output_tokens < 0
+            or type(cached) is not int or not 0 <= cached <= input_tokens
+        ):
+            return {**result, "provider_reason": "invalid_usage"}
+        result["usage"] = {
+            "input_tokens": input_tokens, "output_tokens": output_tokens, "cached_input_tokens": cached,
+        }
+        cost_value = usage.get("cost")
+        if type(cost_value) not in (int, float):
+            return {**result, "provider_reason": "missing_provider_cost"}
+        cost = Decimal(str(cost_value))
+        if not cost.is_finite() or cost < 0:
+            return {**result, "provider_reason": "invalid_provider_cost"}
+        result["provider_cost_usd"] = str(cost)
+        reservation = budget_reservation(approval, 0)
+        if (
+            input_tokens > reservation["input_tokens"] or output_tokens > reservation["output_tokens"]
+            or cost > Decimal(reservation["cost_upper_bound_usd"])
+        ):
+            return {**result, "status": "budget_violation"}
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1:
+            return {**result, "provider_reason": "unexpected_choice_count"}
+        choice = choices[0]
+        finish = choice.get("finish_reason")
+        if finish == "length":
+            return {**result, "status": "response_too_large"}
+        message = choice.get("message") or {}
+        if finish != "stop" or message.get("tool_calls"):
+            return {**result, "provider_reason": finish}
+        content = message.get("content")
+        if not isinstance(content, str):
+            return {**result, "status": "missing_final_message"}
+        if len(content.encode("utf-8")) > MAX_RESPONSE_BYTES:
+            return {**result, "status": "response_too_large"}
+        result["response_text"] = content
+        try:
+            result.update(status="complete", response=json.loads(content))
+        except ValueError:
+            result["status"] = "malformed_response"
+        return result
 
     async def complete():
-        options = {"trust_env": False} if native else {}
-        async with httpx.AsyncClient(base_url="https://openrouter.ai/api/v1/", timeout=seconds, **options) as client:
+        nonlocal stage, method
+        if native:
+            # A prepared client can reach POST just once; the controller invokes
+            # it only after the durable journal intent and independent claim.
+            try:
+                return await generate(prepared.client, prepared.provider, prepared.key)
+            finally:
+                await prepared.client.aclose()
+        stage, method = "catalog", "GET"
+        async with httpx.AsyncClient(base_url="https://openrouter.ai/api/v1/", timeout=seconds) as client:
             catalog = await client.get(f"models/{approval['model']}/endpoints")
             catalog.raise_for_status()
             provider = _openrouter_route(catalog.json(), approval)
-            if native and (not isinstance(provider, str) or not provider):
-                raise ValueError("the verified OpenRouter route lacks a provider identity")
-            response = await client.post(
-                "chat/completions",
-                headers={"Authorization": f"Bearer {_openrouter_key()}"},
-                json={
-                    "model": approval["model"],
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
-                                "Act as a trading-strategy researcher. Apply the supplied agent instruction "
-                                "and notes to the request. Follow the fixed experiment contract and response "
-                                "schema. Return a single structured response using only the supplied evidence. "
-                                "Set prior_verdict to JSON null unless sequential_feedback supplies a verdict, "
-                                "in which case copy that verdict and cite its evidence_id. Write CAGR and "
-                                "drawdown thresholds as fractions, where 0.01 means one percentage point. "
-                                "Use only reported figures and describe untested mechanisms as hypotheses."
-                            ),
-                        },
-                        {
-                            "role": "user",
-                            "content": canonical_json_bytes({"agent": agent, "request": request}).decode("utf-8"),
-                        },
-                    ],
-                    "provider": {
-                        "only": [approval["endpoint"]],
-                        "allow_fallbacks": False,
-                        "require_parameters": True,
-                        "max_price": {
-                            "prompt": float(approval["input_usd_per_million"]),
-                            "completion": float(approval["output_usd_per_million"]),
-                            "request": 0,
-                        },
-                    },
-                    "response_format": {"type": "json_schema", "json_schema": {
-                        "name": "m1_research_response", "strict": True, "schema": _openrouter_schema(request),
-                    }},
-                    "reasoning": {"effort": runtime["reasoning_effort"], "exclude": True},
-                    "max_tokens": approval["output_tokens_per_call"],
-                    "usage": {"include": True},
-                    "tools": [],
-                    "plugins": [],
-                },
-            )
-            response.raise_for_status()
-            payload = response.json()
-            result = {
-                "status": "worker_failed", "usage": None,
-                "provider_response_id": payload.get("id"), "provider": payload.get("provider"),
-            }
-            accepted_models = {approval["model"], approval.get("model_snapshot", approval["model"])}
-            if payload.get("model") not in accepted_models or payload.get("provider") != provider:
-                return {**result, "provider_reason": "unexpected_model_or_provider"}
-            if native:
-                result.update(
-                    route=approval["endpoint"], catalog_attested_snapshot=approval.get("model_snapshot"),
-                    response_model=payload["model"],
-                )
-            usage = payload.get("usage")
-            if not isinstance(usage, dict):
-                return {**result, "provider_reason": "missing_usage"}
-            details = usage.get("prompt_tokens_details") or {}
-            input_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
-            cached = details.get("cached_tokens", 0)
-            if (
-                type(input_tokens) is not int or input_tokens < 0
-                or type(output_tokens) is not int or output_tokens < 0
-                or type(cached) is not int or not 0 <= cached <= input_tokens
-            ):
-                return {**result, "provider_reason": "invalid_usage"}
-            result["usage"] = {
-                "input_tokens": input_tokens, "output_tokens": output_tokens, "cached_input_tokens": cached,
-            }
-            cost_value = usage.get("cost")
-            if type(cost_value) not in (int, float):
-                return {**result, "provider_reason": "missing_provider_cost"}
-            cost = Decimal(str(cost_value))
-            if not cost.is_finite() or cost < 0:
-                return {**result, "provider_reason": "invalid_provider_cost"}
-            result["provider_cost_usd"] = str(cost)
-            reservation = budget_reservation(approval, 0)
-            if (
-                input_tokens > reservation["input_tokens"] or output_tokens > reservation["output_tokens"]
-                or cost > Decimal(reservation["cost_upper_bound_usd"])
-            ):
-                return {**result, "status": "budget_violation"}
-            choices = payload.get("choices")
-            if not isinstance(choices, list) or len(choices) != 1:
-                return {**result, "provider_reason": "unexpected_choice_count"}
-            choice = choices[0]
-            finish = choice.get("finish_reason")
-            if finish == "length":
-                return {**result, "status": "response_too_large"}
-            message = choice.get("message") or {}
-            if finish != "stop" or message.get("tool_calls"):
-                return {**result, "provider_reason": finish}
-            content = message.get("content")
-            if not isinstance(content, str):
-                return {**result, "status": "missing_final_message"}
-            if len(content.encode("utf-8")) > MAX_RESPONSE_BYTES:
-                return {**result, "status": "response_too_large"}
-            result["response_text"] = content
-            try:
-                result.update(status="complete", response=json.loads(content))
-            except ValueError:
-                result["status"] = "malformed_response"
-            return result
+            return await generate(client, provider, _openrouter_key())
 
     async def bounded():
-        return await asyncio.wait_for(complete(), timeout=seconds)
+        remaining = seconds - (monotonic() - started) if native else seconds
+        return await asyncio.wait_for(complete(), timeout=remaining)
 
     try:
-        result = asyncio.run(bounded())
+        if native:
+            if (
+                not native_context or not native_phase
+                or not isinstance(prepared, _NativeOpenRouter) or prepared.consumed
+                or prepared.approval_sha256 != content_hash(approval)
+                or prepared.dispatch_sha256 != _native_dispatch_digest(
+                    agent, request, call_id=runtime.get("native_call_id"), source=runtime.get("native_source"),
+                    plan_sha256=runtime.get("native_plan_sha256"), reasoning_effort=runtime.get("reasoning_effort"),
+                )
+            ):
+                raise ValueError("an unused exact native transport attestation is required")
+            prepared.consumed = True
+            started = prepared.started
+            if monotonic() - started >= seconds:
+                raise TimeoutError
+            result = prepared.runner.run(bounded())
+        else:
+            result = asyncio.run(bounded())
     except TimeoutError:
         result = {"status": "timeout", "usage": None}
     except httpx.HTTPStatusError as exc:
@@ -295,6 +479,8 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
             result["retry_allowed"] = False
     except Exception as exc:
         result = {"status": "worker_failed", "usage": None, "error_type": type(exc).__name__}
+    if native and result.get("status") != "complete":
+        result.update(stage=stage, http_method=method)
     result["elapsed_seconds"] = monotonic() - started
     return result
 
