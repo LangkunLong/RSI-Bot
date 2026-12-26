@@ -759,3 +759,251 @@ def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixtu
     }
     assert len(m1.CampaignJournal(output).read("continuous_settled")) == len(windows)
     assert run(worker=lambda *a, **kw: pytest.fail("settlement redispatched")) == result
+
+
+def _optional_runner(tmp_path, fixture, *, name="optional"):
+    from core.selection.continuous import plan_optional_replay, run_optional_replay
+
+    data, warmup, windows, researcher, _ = _two_windows(fixture)
+    plan = plan_optional_replay(warmup, windows, researcher)
+    output = tmp_path / name
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    def run(worker, *, reveal=None, digest=None):
+        return run_optional_replay(
+            output, warmup=warmup, windows=windows, researcher=researcher,
+            approved_plan_sha256=digest or plan["plan_sha256"],
+            reveal=reveal or (lambda end: _prefix(data, end)), scratch=scratch, fixture_worker=worker,
+        )
+
+    return output, run
+
+
+def _optional_response(request, action, *, changes=None, impact="If drawdown falls, consider adopting the change."):
+    evidence = request["evidence_ids"][:1]
+    feedback = request["sequential_feedback"]
+    if feedback and feedback["evidence_id"] not in evidence:
+        evidence.append(feedback["evidence_id"])
+    response = {
+        "context_sha256": request["context_sha256"],
+        "evidence_ids": evidence,
+        "prediction": {
+            "rationale": "Test if the change reduces drawdown relative to its reference.",
+            "metric": "max_drawdown", "direction": "decrease",
+            "minimum_effect": 0 if action == "KEEP" else 0.001,
+            "prior_verdict": feedback["hypothesis_outcome"]["verdict"] if feedback else None,
+        },
+        "action": action,
+    }
+    if action == "PROBE":
+        response.update(
+            parent_policy_hash=request["incumbent_policy_hash"], changes=changes or {"exit_sessions": 5},
+            decision_impact=impact,
+        )
+    elif action == "ADOPT":
+        measured = next(probe for probe in request["probes"] if probe["eligible"])
+        response.update(policy_hash=measured["policy_hash"])
+        if measured["evidence_id"] not in evidence:
+            evidence.append(measured["evidence_id"])
+    else:
+        response.update(policy_hash=request["incumbent_policy_hash"] if action == "KEEP" else None)
+    return {
+        "status": "complete", "usage": {"input_tokens": 1, "output_tokens": 1},
+        "provider_cost_usd": "0", "response": response,
+    }
+
+
+@pytest.mark.parametrize("probes", [0, 1, 2])
+def test_optional_research_calls_only_for_probes_requested(tmp_path, replay_fixture, probes):
+    from core import price_volume_agents as m1
+
+    output, run = _optional_runner(tmp_path, replay_fixture)
+    packets = []
+
+    def worker(_agent, request, **_):
+        step = len(packets)
+        packets.append(request)
+        assert request["remaining_probe_attempts"] == 2 - step
+        assert len(request["probes"]) == step
+        assert request["phase"] == ("continuous_commit" if step == 2 else "continuous_optional")
+        assert request["probe_slot"] == (None if step == 2 else step + 1)
+        if step == 0:
+            if probes == 0:
+                return _optional_response(request, "KEEP")
+            # The longer breakout fails the activity guard in this fixture.
+            return _optional_response(request, "PROBE", changes={"breakout_sessions": 40} if probes == 2 else None)
+        receipt = request["probes"][-1]
+        assert receipt["status"] == "measured"
+        assert receipt["evidence_id"] in request["evidence_ids"]
+        assert request["sequential_feedback"]["evidence_id"] == receipt["evidence_id"]
+        if receipt["eligible"]:
+            return _optional_response(request, "ADOPT")
+        return _optional_response(request, "PROBE")
+
+    result = run(worker)
+    journal = m1.CampaignJournal(output)
+    assert result["commitments"][0]["choice"]["action"] == ("ADOPT" if probes else "KEEP")
+    assert len(journal.read("continuous_probe")) == probes
+    assert len(journal.read("continuous_committed")) == 1
+    assert len(packets) == probes + 1
+    for kind in ("reserved", "dispatch_intent", "worker_settled", "continuous_worker_receipt"):
+        assert len(journal.read(kind)) == probes + 1
+    if probes == 0:
+        assert result["account"] == result["fixed_p0"]
+        assert result["settlements"][1]["previous_prediction_outcome"]["verdict"] == "inconclusive"
+    assert run(lambda *a, **k: pytest.fail("settled decision redispatched")) == result
+
+
+@pytest.mark.parametrize("first", ["invalid", "duplicate"])
+def test_optional_invalid_and_duplicate_attempts_spend_slots(tmp_path, replay_fixture, first):
+    from core import price_volume_agents as m1
+
+    output, run = _optional_runner(tmp_path, replay_fixture)
+
+    def worker(_agent, request, **_):
+        if request["phase"] == "continuous_commit":
+            assert request["remaining_probe_attempts"] == 0
+            statuses = ("invalid", "measured") if first == "invalid" else ("measured", "duplicate")
+            assert tuple(probe["status"] for probe in request["probes"]) == statuses
+            skipped = next(probe for probe in request["probes"] if probe["status"] != "measured")
+            assert "metrics" not in skipped
+            return _optional_response(request, "KEEP")
+        impact = "" if request["probe_slot"] == 1 and first == "invalid" else "May favor this over keeping."
+        return _optional_response(request, "PROBE", impact=impact)
+
+    assert run(worker)["status"] == "complete"
+    assert len(m1.CampaignJournal(output).read("dispatch_intent")) == 3
+
+
+@pytest.mark.parametrize("invalid", ["third_probe", "unmeasured_adopt", "future_citation", "stale_context"])
+def test_optional_blocks_invalid_commit_before_next_reveal(tmp_path, replay_fixture, invalid):
+    from core import price_volume_agents as m1
+
+    output, run = _optional_runner(tmp_path, replay_fixture)
+    data, _, windows, _, _ = replay_fixture
+
+    def worker(_agent, request, **_):
+        if invalid == "third_probe":
+            return _optional_response(request, "PROBE")
+        result = _optional_response(request, "KEEP")
+        if invalid == "unmeasured_adopt":
+            result["response"].update(action="ADOPT", policy_hash="1" * 64)
+        elif invalid == "future_citation":
+            result["response"]["evidence_ids"].append("window:1:settled")
+        else:
+            result["response"]["context_sha256"] = "0" * 64
+        return result
+
+    def reveal(end):
+        assert end == windows[0].sessions[-1]
+        return _prefix(data, end)
+
+    with pytest.raises(m1.CampaignBlocked, match="invalid continuous choice"):
+        run(worker, reveal=reveal)
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("dispatch_intent")) == (3 if invalid == "third_probe" else 1)
+    assert not journal.read("continuous_committed")
+
+
+@pytest.mark.parametrize("event", ["continuous_probe", "continuous_committed"])
+def test_optional_restarts_from_durable_branch_without_redispatch(tmp_path, monkeypatch, replay_fixture, event):
+    from core import price_volume_agents as m1
+
+    output, run = _optional_runner(tmp_path, replay_fixture)
+    original = m1.CampaignJournal.append
+    seen_slots = []
+
+    def crash(self, event_type, payload):
+        result = original(self, event_type, payload)
+        if event_type == event:
+            raise InterruptedError("after durable record")
+        return result
+
+    def worker(_agent, request, **_):
+        seen_slots.append(request["probe_slot"])
+        return _optional_response(request, "PROBE" if request["probe_slot"] == 1 else "ADOPT")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m1.CampaignJournal, "append", crash)
+        with pytest.raises(InterruptedError, match="after durable"):
+            run(worker)
+    result = run(worker)
+    baseline, uninterrupted = _optional_runner(tmp_path, replay_fixture, name="optional-baseline")
+    assert seen_slots == [1, 2]
+    assert result == uninterrupted(worker)
+    assert m1.CampaignJournal(output).read() == m1.CampaignJournal(baseline).read()
+
+
+def test_optional_ambiguous_second_intent_never_retries(tmp_path, replay_fixture):
+    from core import price_volume_agents as m1
+
+    output, run = _optional_runner(tmp_path, replay_fixture)
+
+    def crash(_agent, request, **_):
+        if request["probe_slot"] == 2:
+            raise KeyboardInterrupt("after second intent")
+        return _optional_response(request, "PROBE")
+
+    with pytest.raises(KeyboardInterrupt, match="second intent"):
+        run(crash)
+    with pytest.raises(m1.UncertainDispatch, match="never redispatch"):
+        run(lambda *a, **k: pytest.fail("ambiguous decision redispatched"))
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("dispatch_intent")) == 2
+    assert len(journal.read("continuous_probe")) == 1
+    assert not journal.read("continuous_committed")
+
+
+def test_optional_requests_are_invariant_to_later_changes(tmp_path, replay_fixture):
+    from dataclasses import replace
+
+    from core import price_volume_agents as m1
+    from core.price_volume_research import research_prefix_digest
+
+    data, warmup, windows, researcher, fixed_plan = _two_windows(replay_fixture)
+    future = _prefix(data, windows[-1].sessions[-1])
+    rows = future["bars"]["date"] == windows[-1].sessions[-1]
+    future["bars"].loc[rows, "volume"] *= 2
+    changed = (*windows[:-1], replace(
+        windows[-1], prefix_sha256=research_prefix_digest(future, windows[-1].sessions[-1]),
+    ))
+
+    def worker(_agent, request, **_):
+        return _optional_response(request, "PROBE" if request["probe_slot"] == 1 else "ADOPT")
+
+    left, run_left = _optional_runner(tmp_path, replay_fixture)
+    right, run_right = _optional_runner(
+        tmp_path, (future, warmup, changed, researcher, fixed_plan), name="optional-future",
+    )
+    original, altered = run_left(worker), run_right(worker)
+    assert original["plan_sha256"] != altered["plan_sha256"]
+    assert original["commitments"] == altered["commitments"]
+    assert original["settlements"][0] == altered["settlements"][0]
+    assert original["settlements"][-1]["input_prefix_sha256"] != altered["settlements"][-1]["input_prefix_sha256"]
+    assert m1.CampaignJournal(left).read("dispatch_intent") == m1.CampaignJournal(right).read("dispatch_intent")
+
+
+def test_optional_plan_is_separate_and_has_no_paid_route(tmp_path, replay_fixture):
+    from core import price_volume_agents as m1
+    from core.selection.continuous import _run_locked, plan_optional_replay
+
+    _, warmup, windows, researcher, fixed = _two_windows(replay_fixture)
+    plan = plan_optional_replay(warmup, windows, researcher)
+    assert plan["max_probe_attempts_per_decision"] == fixed["probes_per_decision"] == 2
+    assert plan["max_dispatches"] == fixed["max_dispatches"] == 3
+    assert plan["max_provider_cost_usd"] == fixed["max_provider_cost_usd"] == "0"
+    assert plan["plan_sha256"] != fixed["plan_sha256"]
+    output, run = _optional_runner(tmp_path, replay_fixture)
+
+    def forbidden(*_a, **_k):
+        pytest.fail("work started before approval and mode checks")
+
+    with pytest.raises(m1.CampaignBlocked, match="approved digest"):
+        run(forbidden, reveal=forbidden, digest=fixed["plan_sha256"])
+    with pytest.raises(m1.CampaignBlocked, match="offline fixture only"):
+        _run_locked(
+            output, plan, warmup, windows, researcher, plan["plan_sha256"], forbidden, forbidden,
+            tmp_path / "scratch", approval={},
+        )
+    assert not output.exists()

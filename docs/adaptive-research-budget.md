@@ -1,0 +1,58 @@
+# Decision: two probes are a ceiling, not a quota
+
+Let the researcher choose when to stop searching and commit. The objective is
+continuous adaptation: keep, revise, or pause entries when the evidence
+warrants it. A new strategy is not required. Do not change the existing
+backtester, strategy space, cost scenarios, or eligibility checks for this test.
+
+## Evidence and limits
+
+The [2023–24 development replay](continuous-research-2023-24.md) used two
+probe attempts before every commitment. All three adopted strategies came
+from the first probe. One second probe was a duplicate; another supported
+a prediction that its candidate would worsen the result relative to its parent,
+and the researcher kept the incumbent. We did not record a decision before the
+second probe, so we cannot know whether it changed the researcher's mind.
+Two of three adoption forecasts predicted a decrease relative to the continuing
+incumbent where the measured effect was an increase. Forecast accuracy and the
+value of the strategy decision should be reported separately.
+
+The approach is inspired by [value-of-computation research][metareasoning] and
+[cost-aware stopping][stopping]. Ask what the next test could change, rather
+than inventing an expected dollar value or assuming a larger search improves
+trading. Stop early when further evidence is not useful. The sequence permits
+another test if uncertainty remains, including after a successful first probe.
+
+## Offline prototype and acceptance
+
+- The separately hashed `plan_optional_replay` / `run_optional_replay` mode
+  uses scripted workers with zero provider cost. It cannot use the paid route.
+  The fixed two-probe replay, its approval flow, and its historical artifacts
+  are unchanged.
+- At each decision, commit immediately or request a retrospective probe of
+  one change from a measured parent. Before testing, state what the result
+  could change. See each verified result before deciding again. Invalid and
+  duplicate attempts spend slots without manufacturing a measurement.
+- Allow zero, one, or two probes under the same worst-case ceiling: three
+  calls including one commitment per decision. After two attempts only a
+  commitment is valid. Only a cited eligible measured policy can be adopted.
+  KEEP and ABSTAIN still differ: ABSTAIN disables new entries, not exits.
+- Keep the comparison explicit. Probe effects compare the candidate with its
+  measured parent in the settled window. A commitment forecast compares next
+  window against continuing the same incumbent and entry permission, not
+  fixed P0. Record both cost scenarios.
+- Synthetic checks exercise all three paths, verify the cap, reject stale or
+  future citations and unmeasured adoption, reconstruct decisions after a
+  restart without repeating calls, and check that later data cannot alter
+  earlier requests. This verifies the controller, not model judgment or returns.
+
+If a later evaluation is separately approved, compare optional stopping with
+the original fixed-two arm under the same maximum calls, costs, information
+and strategy rules. Predefine how to compare decisions, outcomes and research
+effort; report attempts, measured calls and cost. If possible record a
+provisional choice before the next test to distinguish confirming evidence
+from a decision change. Fewer calls alone are not success. No new model calls,
+unseen-data tests, forward deployment or collector changes are authorized here.
+
+[metareasoning]: https://doi.org/10.1016/0004-3702(91)90015-C
+[stopping]: https://proceedings.mlr.press/v306/xie26c.html

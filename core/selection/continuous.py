@@ -44,6 +44,8 @@ from core.price_volume_research import (
 P0 = PolicySpec()
 SCENARIOS = (BASE_COST_SCENARIO, STRESS_COST_SCENARIO)
 MAX_DECISIONS = 8
+_MAX_PROBE_ATTEMPTS = 2
+_OPTIONAL_FIXTURE_MODE = "offline_optional_fixture/v1"
 _FIXTURE_RUNTIME = {"model": "offline-fixture", "reasoning_effort": "none"}
 _HASH = re.compile(r"[a-f0-9]{64}")
 _PROVIDER_EVENTS = ("worker_started", "worker_settled", "worker_failed")
@@ -99,7 +101,7 @@ def _plan(warmup: tuple[str, ...], windows: tuple[Window, ...], researcher: Rese
         "risk": "native-p0-activity-and-drawdown/v1",
         "cost_scenarios": [asdict(s) for s in SCENARIOS],
         "route": _FIXTURE_RUNTIME,
-        "probes_per_decision": 2, "max_dispatches": 3 * (len(windows) - 1),
+        "probes_per_decision": _MAX_PROBE_ATTEMPTS, "max_dispatches": (_MAX_PROBE_ATTEMPTS + 1) * (len(windows) - 1),
         "max_provider_cost_usd": "0",
     }
 
@@ -108,6 +110,16 @@ def plan_replay(
     warmup: tuple[str, ...], windows: tuple[Window, ...], researcher: ResearcherArtifact,
 ) -> dict[str, Any]:
     plan = _plan(warmup, windows, researcher)
+    return {**plan, "plan_sha256": m1.content_hash(plan)}
+
+
+def plan_optional_replay(
+    warmup: tuple[str, ...], windows: tuple[Window, ...], researcher: ResearcherArtifact,
+) -> dict[str, Any]:
+    """Pin the distinct offline contract without changing the fixed replay plan."""
+    plan = _plan(warmup, windows, researcher)
+    plan["mode"] = _OPTIONAL_FIXTURE_MODE
+    plan["max_probe_attempts_per_decision"] = plan.pop("probes_per_decision")
     return {**plan, "plan_sha256": m1.content_hash(plan)}
 
 
@@ -491,7 +503,7 @@ def _complete(results: dict[str, Any]) -> bool:
 def _request(
     phase: str, turn: int, settled: dict[str, Any], history: list[dict[str, Any]],
     incumbent: PolicySpec, probes: list[dict[str, Any]], slot: int | None = None,
-    *, incumbent_entries_enabled: bool, agent: dict[str, Any],
+    *, incumbent_entries_enabled: bool, agent: dict[str, Any], optional_probes: bool = False,
 ) -> dict[str, Any]:
     # No plan digest, future calendar, filenames, data/availability counts or
     # results from unrevealed windows ever enter the research worker request.
@@ -561,6 +573,26 @@ def _request(
         },
         "allowed_changes": {k: list(v) for k, v in m1.STRATEGY_GRAMMAR.items()},
     }
+
+    if optional_probes:
+        remaining = _MAX_PROBE_ATTEMPTS - len(probes)
+        fields["remaining_probe_attempts"] = remaining
+        contract = fields["hypothesis_contract"]
+        contract["test"] = (
+            ("PROBE: candidate minus cited measured parent on the settled window. " if remaining else "")
+            + "Commit: chosen policy and entry permission minus continuing the same incumbent next window, "
+            "not minus fixed P0. Use CAGR/drawdown fractions (0.01 is one percentage point) or whole "
+            "closed-trade counts. A positive signed_effect favors the stated direction, not necessarily "
+            "a higher raw metric or a profitable window. The threshold applies in both cost scenarios."
+        )
+        if remaining:
+            fields["instruction"] += (
+                " Or choose PROBE: use the normal proposal fields (one allowed field changed from a listed "
+                "measured parent), add action PROBE and a short decision_impact stating how the result could "
+                "change your choice. Test settled history only. Invalid and duplicate attempts count; "
+                "commit now if another test would not inform the decision."
+            )
+            contract["minimum_effect"] += " PROBE always needs a positive threshold."
 
     def packet():
         fields["evidence_ids"] = list(dict.fromkeys([
@@ -640,10 +672,32 @@ def run_replay(
     return _run_locked(output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, fixture_worker, scratch)
 
 
+def run_optional_replay(
+    output: Path, *, warmup: tuple[str, ...], windows: tuple[Window, ...],
+    researcher: ResearcherArtifact, approved_plan_sha256: str,
+    reveal: Callable[[str], dict[str, Any]], fixture_worker: Callable[..., dict[str, Any]],
+    scratch: Path,
+) -> dict[str, Any]:
+    """Exercise optional stopping with a scripted fixture, never a native paid worker."""
+    plan = plan_optional_replay(warmup, windows, researcher)
+    return _run_locked(output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, fixture_worker, scratch)
+
+
+def _optional_proposal(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or raw.get("action") != "PROBE":
+        raise m1.InvalidWorkerOutput("choose PROBE or a valid commitment")
+    impact = raw.get("decision_impact")
+    if not isinstance(impact, str) or not impact.strip():
+        raise m1.InvalidWorkerOutput("PROBE must say what its result could change")
+    return {key: value for key, value in raw.items() if key not in ("action", "decision_impact")}
+
+
 def _run_locked(
     output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, worker, scratch,
     approval=None, before_dispatch=None,
 ):
+    if plan.get("mode") == _OPTIONAL_FIXTURE_MODE and (approval is not None or before_dispatch is not None):
+        raise m1.CampaignBlocked("optional probes are an offline fixture only")
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("continuous replay plan differs from the approved digest")
     agent = researcher.agent
@@ -739,13 +793,26 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         incumbent = schedule[-1].policy
         probes = []
         seen = {m1.policy_hash(incumbent)}
-        for slot in (1, 2):
+        optional = plan["mode"] == _OPTIONAL_FIXTURE_MODE
+        for slot in range(1, _MAX_PROBE_ATTEMPTS + 1):
             evidence_id = f"window:{index}:probe:{slot}"
             request = _request(
-                "continuous_probe", index, settled, history, incumbent, probes, slot,
-                incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent,
+                "continuous_optional" if optional else "continuous_probe",
+                index, settled, history, incumbent, probes, slot,
+                incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
             )
-            raw = _output(tape.dispatch(evidence_id, request, agent, worker, plan["max_dispatches"], scratch))
+            call_id = f"window:{index}:decision:{slot}" if optional else evidence_id
+            raw = _output(tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch))
+            if optional:
+                if isinstance(raw, dict) and raw.get("action") in ("KEEP", "ADOPT", "ABSTAIN"):
+                    break
+                try:
+                    raw = _optional_proposal(raw)
+                except m1.InvalidWorkerOutput as exc:
+                    probe = {"evidence_id": evidence_id, "status": "invalid", "reason": str(exc)}
+                    tape.record("continuous_probe", probe)
+                    probes.append(probe)
+                    continue
             parents = {key: PolicySpec(**policy) for key, policy in request["measured_policies"].items()}
             parent, candidate, reason = m1._resolve_sequential_action(raw, request, parents)
             probe = {"evidence_id": evidence_id, "status": "invalid", "reason": reason}
@@ -777,11 +844,12 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             tape.record("continuous_probe", probe)
             probes.append(probe)
 
-        request = _request(
-            "continuous_commit", index, settled, history, incumbent, probes,
-            incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent,
-        )
-        raw = _output(tape.dispatch(f"window:{index}:choice", request, agent, worker, plan["max_dispatches"], scratch))
+        else:
+            request = _request(
+                "continuous_commit", index, settled, history, incumbent, probes,
+                incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
+            )
+            raw = _output(tape.dispatch(f"window:{index}:choice", request, agent, worker, plan["max_dispatches"], scratch))
         try:
             action, chosen = _choice(raw, request, probes)
         except m1.InvalidWorkerOutput as exc:
