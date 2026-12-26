@@ -4,6 +4,9 @@ The dashboard displays one **synthetic** price-and-volume shadow trial. It is no
 paper account, an execution engine, a live dashboard or evidence of returns. It does
 not collect market data, call a model, send an order or change the #189 study.
 
+The [2023–24 continuous research replay](continuous-research-2023-24.md)
+is a separate historical development run, not the synthetic fixture below.
+
 ## Run the dashboard offline
 
 Start in a trusted source checkout with the [prepared Python environment](../README.md#setup-and-offline-checks).
