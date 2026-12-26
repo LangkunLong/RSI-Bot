@@ -591,12 +591,18 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         measured, baseline = _window_metrics(results, window), _window_metrics(control, window)
         feedback = None
         if actions:
-            incumbent = _evaluate(data, prior_schedule, start, end, intermediate)
-            prediction = actions[-1]["choice"]["prediction"]
-            feedback = m1._hypothesis_outcome(
-                {"response": {"prediction": prediction}},
-                research_utility(_window_metrics(incumbent, window), measured),
-            )
+            active, prior = schedule[-1], prior_schedule[-1]
+            if active.policy == prior.policy and active.allow_entries == prior.allow_entries:
+                # An unchanged action has no distinct counterfactual. Keep the
+                # account measurements without grading its directional forecast against itself.
+                feedback = {"verdict": "inconclusive", "signed_effects": {}, "reason": "unchanged_action"}
+            else:
+                incumbent = _evaluate(data, prior_schedule, start, end, intermediate)
+                prediction = actions[-1]["choice"]["prediction"]
+                feedback = m1._hypothesis_outcome(
+                    {"response": {"prediction": prediction}},
+                    research_utility(_window_metrics(incumbent, window), measured),
+                )
         settled = {
             "evidence_id": f"window:{index}:settled", "start": window.sessions[0], "end": end,
             "portfolio": measured, "fixed_p0": baseline, "previous_prediction_outcome": feedback,

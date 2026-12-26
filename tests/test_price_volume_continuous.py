@@ -577,3 +577,65 @@ def test_returned_metered_worker_failure_blocks_and_does_not_retry(tmp_path, rep
     with pytest.raises(m1.CampaignBlocked, match="worker failed.*no retry"):
         run(worker=lambda *_a, **_k: pytest.fail("failed worker redispatched"))
     assert len(journal.read("dispatch_intent")) == 1
+
+
+def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixture):
+    from core import price_volume_agents as m1
+    from core.selection.continuous import _evaluate, _window_metrics
+
+    data, _, windows, _, _ = replay_fixture
+    output, run = _runner(tmp_path, replay_fixture)
+    actions = ["ADOPT", "KEEP", "KEEP", "ABSTAIN", "ABSTAIN", "KEEP", "KEEP", "KEEP"]
+    packets = {}
+
+    def worker(agent, request, **kwargs):
+        turn = request["turn"]
+        if request["phase"] == "continuous_commit":
+            packets[turn] = request["settled_account"]
+        result = _scripted(request)
+        if request["phase"] == "continuous_commit" and turn:
+            action = actions[turn]
+            result["response"].update(
+                action=action, policy_hash=None if action == "ABSTAIN" else request["incumbent_policy_hash"],
+            )
+            if turn == 2:
+                result["response"]["prediction"]["minimum_effect"] = 1e-13
+        return result
+
+    result = run(worker=worker)
+    assert [row["choice"]["action"] for row in result["commitments"]] == actions
+    assert result["settlements"][0]["previous_prediction_outcome"] is None
+    schedule = (PolicyActivation(windows[0].sessions[0], PolicySpec()),)
+    no_change = {}
+    for index, (action, commitment, receipt) in enumerate(
+        zip(actions, result["commitments"], result["settlements"][1:], strict=True)
+    ):
+        prior = schedule
+        window = windows[index + 1]
+        prefix = _prefix(data, window.sessions[-1])
+        schedule += (PolicyActivation(window.sessions[0], PolicySpec(**commitment["policy"]), action != "ABSTAIN"),)
+        intermediate = index + 2 < len(windows)
+        account = _evaluate(prefix, schedule, windows[0].sessions[0], window.sessions[-1], intermediate)
+        assert receipt["portfolio"] == _window_metrics(account, window)
+        outcome = receipt["previous_prediction_outcome"]
+        if index in (1, 2, 4, 6, 7):
+            assert (schedule[-1].policy, schedule[-1].allow_entries) == (prior[-1].policy, prior[-1].allow_entries)
+            no_change[index] = outcome
+        else:
+            counterfactual = _evaluate(prefix, prior, windows[0].sessions[0], window.sessions[-1], intermediate)
+            reference = _window_metrics(counterfactual, window)
+            measured = receipt["portfolio"]
+            # Changed ADOPT, first ABSTAIN, and KEEP-after-ABSTAIN really
+            # compare different action schedules, even when effects are zero.
+            assert outcome["signed_effects"] == {
+                scenario: reference[scenario]["metrics"]["max_drawdown"] - measured[scenario]["metrics"]["max_drawdown"]
+                for scenario in ("base", "stress")
+            }
+        if intermediate:
+            assert packets[index + 1]["previous_prediction_outcome"] == outcome
+    assert no_change == {
+        index: {"verdict": "inconclusive", "signed_effects": {}, "reason": "unchanged_action"}
+        for index in (1, 2, 4, 6, 7)
+    }
+    assert len(m1.CampaignJournal(output).read("continuous_settled")) == len(windows)
+    assert run(worker=lambda *a, **kw: pytest.fail("settlement redispatched")) == result
