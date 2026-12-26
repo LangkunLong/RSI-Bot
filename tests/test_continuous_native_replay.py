@@ -1,0 +1,417 @@
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from core import price_volume_agents as m1
+from core import price_volume_model
+from core.price_volume_episodes import ResearcherArtifact
+from core.price_volume_research import PolicySpec, load_existing_data
+from scripts import continuous_research_replay as native
+
+
+@pytest.fixture
+def custody_fixture(tmp_path, research_bundle_factory, monkeypatch):
+    corpus = research_bundle_factory(tmp_path / "synthetic", end="2021-02-05")
+    sessions = load_existing_data(corpus)["sessions"]
+    quarters = tuple((sessions[i], sessions[i + 1], 2) for i in range(200, 216, 2))
+    artifact = tmp_path / "researcher.json"
+    agent = ResearcherArtifact.from_agent(m1.BASELINE_AGENT)
+    artifact.write_bytes(agent.contents)
+    monkeypatch.setattr(native, "CHECKOUT", tmp_path / "simulated-checkout")
+    monkeypatch.setattr(native, "_source", lambda: {"commit": "c" * 40, "tree": "d" * 40})
+    monkeypatch.setattr(native, "CORPUS", native._hash_inputs(corpus))
+    monkeypatch.setattr(native, "QUARTERS", quarters)
+    monkeypatch.setattr(native, "WARMUP_SESSIONS", 200)
+    monkeypatch.setattr(native, "RESEARCHER", agent.sha256)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def prepare(name, output="journal"):
+        custody = tmp_path / name
+        native.prepare(corpus, custody)
+        return custody, native.plan_replay(custody, artifact, output=tmp_path / output)
+
+    return corpus, artifact, scratch, prepare
+
+
+def _worker_result(request, sequence):
+    response = {
+        "context_sha256": request["context_sha256"], "evidence_ids": request["evidence_ids"][:1],
+        "prediction": {
+            "rationale": "Check whether an exit setting affects drawdown.",
+            "metric": "max_drawdown", "direction": "decrease", "minimum_effect": 0.01, "prior_verdict": None,
+        },
+    }
+    incumbent = request["incumbent_policy_hash"]
+    if request["phase"] == "continuous_probe":
+        choices = [n for n in (5, 10, 20) if n != PolicySpec().exit_sessions]
+        response.update(parent_policy_hash=incumbent, changes={"exit_sessions": choices[request["probe_slot"] - 1]})
+    else:
+        response.update(action="KEEP", policy_hash=incumbent)
+        assert m1._worker_schema_for_request(request) == m1.CONTINUOUS_DECISION_SCHEMA
+    approved = native.APPROVAL
+    return {
+        "status": "complete", "usage": {"input_tokens": 200, "output_tokens": 20, "cached_input_tokens": 50},
+        "provider_cost_usd": "0.001", "route": approved["endpoint"], "provider": "Fixture provider",
+        "catalog_attested_snapshot": approved["model_snapshot"], "response_model": approved["model"],
+        "provider_response_id": f"fixture-{sequence}", "elapsed_seconds": 1.25, "response": response,
+    }
+
+
+def _run(fixture, output, custody, plan, digest=None):
+    _, artifact, scratch, _ = fixture
+    return native.run_replay(
+        output, custody=custody, artifact=artifact, scratch=scratch,
+        approved_plan_sha256=plan["plan_sha256"] if digest is None else digest,
+    )
+
+
+def test_native_plan_rejects_unapproved_source_artifact_and_mutated_bundle(
+    custody_fixture, tmp_path, monkeypatch,
+):
+    _, artifact, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", lambda *a, **kw: pytest.fail("unexpected dispatch"))
+    with pytest.raises(m1.CampaignBlocked, match="separately approved canonical plan"):
+        _run(custody_fixture, output, custody, plan, digest="0" * 64)
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "_source", lambda: {"commit": "0" * 40, "tree": "d" * 40})
+        with pytest.raises(m1.CampaignBlocked, match="exact source"):
+            _run(custody_fixture, output, custody, plan)
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "RESEARCHER", "0" * 64)
+        with pytest.raises(m1.CampaignBlocked, match="exact accepted M1"):
+            _run(custody_fixture, output, custody, plan)
+    assert artifact.is_file()
+    modified = custody / native.QUARTERS[-1][1] / "prices_provenance.json"
+    modified.write_bytes(modified.read_bytes() + b" ")
+    with pytest.raises(m1.CampaignBlocked, match="registered prefix files differ"):
+        _run(custody_fixture, output, custody, plan)
+    assert not output.exists()
+
+
+def test_paid_approval_cannot_start_a_second_output(custody_fixture, tmp_path, monkeypatch):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    attempts = []
+
+    def worker(agent, request, **kw):
+        attempts.append(request)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    with pytest.raises(KeyboardInterrupt):
+        _run(custody_fixture, tmp_path / "journal", custody, plan)
+    # The first request now has an intent, but an uncertain payment.
+    def rejected_worker(*args, **kwargs):
+        pytest.fail("duplicate dispatch reached the native worker")
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", rejected_worker)
+    with pytest.raises(m1.CampaignBlocked, match="separately approved canonical plan"):
+        _run(custody_fixture, tmp_path / "elsewhere", custody, plan)
+    assert len(attempts) == 1
+    assert not (tmp_path / "elsewhere").exists()
+    assert plan["paid_execution"]["output"] == str(tmp_path / "journal")
+    _, artifact, scratch, _ = custody_fixture
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="not an alias"):
+        native.plan_replay(custody, artifact, output=alias / "journal")
+    with pytest.raises(ValueError, match="not aliases"):
+        native.run_replay(
+            alias / "journal", custody=custody, artifact=artifact, scratch=scratch,
+            approved_plan_sha256=plan["plan_sha256"],
+        )
+
+
+@pytest.mark.parametrize("fault", [
+    "lost", "replaced", "corrupt", "wrong-claim", "lost-claim", "lost-claim-dir", "rewound",
+])
+def test_claim_blocks_compromised_original_journals(custody_fixture, tmp_path, monkeypatch, fault):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    database = output / "events.sqlite3"
+    claim = Path(plan["paid_execution"]["claim"]) / "once.jsonl"
+    snapshots = []
+
+    def worker(agent, request, **kwargs):
+        snapshots.append(database.read_bytes())
+        if len(snapshots) == 2:
+            raise KeyboardInterrupt
+        return _worker_result(request, 1)
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    with pytest.raises(KeyboardInterrupt):
+        _run(custody_fixture, output, custody, plan)
+    with monkeypatch.context() as patch:
+        patch.setattr(price_volume_model, "invoke_openrouter", lambda *a, **kw: pytest.fail("paid call retransmitted"))
+        if fault == "lost":
+            shutil.rmtree(output)
+        elif fault == "replaced":
+            renamed = database.with_suffix(".old")
+            database.rename(renamed)
+            shutil.copyfile(renamed, database)
+        elif fault == "corrupt":
+            database.write_text("not a valid journal")
+        elif fault == "wrong-claim":
+            header, *marks = claim.read_bytes().splitlines(keepends=True)
+            claim.write_bytes(header.replace(plan["plan_sha256"].encode(), b"0" * 64) + b"".join(marks))
+        elif fault == "lost-claim":
+            claim.unlink()
+        elif fault == "lost-claim-dir":
+            shutil.rmtree(claim.parent)
+        else:
+            # In-place rollback retains inode and start nonce but loses an attempted call.
+            database.write_bytes(snapshots[0])
+        with pytest.raises(m1.CampaignBlocked, match="paid claim|history differ"):
+            _run(custody_fixture, output, custody, plan)
+
+
+def test_interruption_between_paid_claim_and_journal_fails_closed(custody_fixture, tmp_path, monkeypatch):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", lambda *a, **kw: pytest.fail("unexpected dispatch"))
+    with monkeypatch.context() as patch:
+        patch.setattr(m1, "CampaignJournal", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _run(custody_fixture, output, custody, plan)
+    assert Path(plan["paid_execution"]["claim"]).is_dir()
+    with pytest.raises(m1.CampaignBlocked, match="paid claim or original journal is missing"):
+        _run(custody_fixture, output, custody, plan)
+    assert not (output / "events.sqlite3").exists()
+
+
+def test_second_paid_writer_cannot_enter_the_claim(custody_fixture, tmp_path, monkeypatch):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    attempts = []
+
+    def worker(agent, request, **kwargs):
+        attempts.append(request)
+        assert len(attempts) == 1
+        with pytest.raises(m1.CampaignBlocked, match="another campaign writer"):
+            _run(custody_fixture, output, custody, plan)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    with pytest.raises(KeyboardInterrupt):
+        _run(custody_fixture, output, custody, plan)
+    assert len(attempts) == 1
+
+
+def test_native_run_uses_21_receipts_causal_prefix_and_continuous_account(
+    custody_fixture, tmp_path, monkeypatch,
+):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    loaded = []
+    requests = []
+    completed_resume = False
+
+    def load(path):
+        if loaded:
+            journal = m1.CampaignJournal(output)
+            expected_commits = len(native.QUARTERS) - 1 if completed_resume else len(loaded)
+            assert len(journal.read("continuous_committed")) == expected_commits
+        loaded.append(path.name)
+        return load_existing_data(path)
+
+    def worker(agent, request, *, runtime, worker_dir):
+        assert runtime["approval"] == plan["approval"]
+        assert runtime["reasoning_effort"] == plan["route"]["reasoning_effort"]
+        assert worker_dir.startswith(str(custody_fixture[2]))
+        assert request["settled_account"]["end"] == loaded[-1]
+        if len(loaded) < len(native.QUARTERS):
+            next_start, next_cutoff, _ = native.QUARTERS[len(loaded)]
+            assert next_start not in str(request) and next_cutoff not in str(request)
+        requests.append(request)
+        return _worker_result(request, len(requests))
+
+    monkeypatch.setattr(native, "load_existing_data", load)
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    result = _run(custody_fixture, output, custody, plan)
+    assert result["metering"] == {
+        "settled_dispatches": 21, "provider_cost_usd": "0.021", "input_plus_output_tokens": 4620,
+    }
+    assert result["route_evidence"] == {
+        "catalog_attested_snapshot": native.APPROVAL["model_snapshot"],
+        "dated_response_model_count": 0, "alias_response_model_count": 21,
+    }
+    assert [row["choice"]["action"] for row in result["commitments"]] == ["KEEP"] * 7
+    assert loaded == [q[1] for q in native.QUARTERS]
+    assert plan["final_call_reservation"]["cost_upper_bound_usd"] == "0.3854336"
+    assert plan["max_provider_cost_usd"] == "8.0941056"
+    assert not (custody_fixture[2] / "unused").exists()
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("dispatch_intent")) == len(journal.read("continuous_worker_receipt")) == 21
+    claim = Path(plan["paid_execution"]["claim"]) / "once.jsonl"
+    claimed = claim.read_bytes()
+    assert len(claimed.splitlines()) == 22
+    assert [record["payload"]["budget_reservation"] for record in journal.read("dispatch_intent")] == [
+        price_volume_model.budget_reservation(native.APPROVAL, prior) for prior in range(21)
+    ]
+    assert all(row["payload"]["status"] == "measured" for row in journal.read("continuous_probe"))
+    for name, account in result["account"].items():
+        control = result["fixed_p0"][name]
+        assert len(account["daily_equity"]) == 16
+        assert account["daily_equity"] == control["daily_equity"]
+        assert account["fills"] == control["fills"]
+        assert account["last_valuation"]["equity"] == pytest.approx(
+            account["last_valuation"]["cash"] + sum(p["market_value"] for p in account["open_positions"])
+        )
+    loaded.clear()
+    completed_resume = True
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", lambda *a, **kw: pytest.fail("settled call retransmitted"))
+    assert _run(custody_fixture, output, custody, plan) == result
+    assert claim.read_bytes() == claimed
+    assert len(journal.read("dispatch_intent")) == 21
+
+
+def test_different_future_prefix_does_not_change_prior_native_requests(custody_fixture, tmp_path, monkeypatch):
+    corpus, _, _, prepare = custody_fixture
+    before, plan_a = prepare("before", "output-a")
+    last = native.QUARTERS[-1][1]
+    with sqlite3.connect(corpus / "pit_bundle.sqlite3") as connection:
+        connection.execute("update price set volume=volume+123 where trade_date=? and ticker='AAA'", (last,))
+    manifest = corpus / "bundle_manifest.json"
+    manifest.write_bytes(m1.canonical_json_bytes({
+        **native.json.loads(manifest.read_bytes()), "bundle_sha256": m1.file_hash(corpus / "pit_bundle.sqlite3"),
+    }))
+    monkeypatch.setattr(native, "CORPUS", native._hash_inputs(corpus))
+    after, plan_b = prepare("after", "output-b")
+    # Rebuild the previous approved plan with its own exact lock.
+    requests = []
+
+    def worker(agent, request, **kw):
+        requests.append(m1.canonical_json_bytes(request))
+        return _worker_result(request, len(requests))
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "CORPUS", plan_a["custody"]["corpus"])
+        first = _run(custody_fixture, tmp_path / "output-a", before, plan_a)
+    prior = list(requests)
+    requests.clear()
+    second = _run(custody_fixture, tmp_path / "output-b", after, plan_b)
+    assert prior == requests and first["commitments"] == second["commitments"]
+    assert first["settlements"][:-1] == second["settlements"][:-1]
+    assert first["settlements"][-1]["input_prefix_sha256"] != second["settlements"][-1]["input_prefix_sha256"]
+
+
+@pytest.mark.parametrize(("fault", "message", "expected"), [
+    ("route", "mismatched", 1), ("cost", "exceeds", 1), ("usage", "unknown or invalid", 1),
+    ("time", "exceeds", 1), ("duplicate", "duplicate native", 2), ("uncertain", "never redispatch", 1),
+])
+def test_native_blocks_bad_receipts_and_never_retries(
+    custody_fixture, tmp_path, monkeypatch, fault, message, expected,
+):
+    _, _, _, prepare = custody_fixture
+    custody, plan = prepare("prepared")
+    output = tmp_path / "journal"
+    attempted = []
+
+    def worker(agent, request, **kw):
+        attempted.append(request)
+        result = _worker_result(request, len(attempted))
+        if fault == "uncertain":
+            raise KeyboardInterrupt
+        result.update({
+            "route": {"route": "other/route"}, "cost": {"provider_cost_usd": "0.3854337"},
+            "usage": {"usage": None}, "time": {"elapsed_seconds": 90.01},
+            "duplicate": {"provider_response_id": "reused"},
+        }[fault])
+        return result
+
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    if fault == "uncertain":
+        with pytest.raises(KeyboardInterrupt):
+            _run(custody_fixture, output, custody, plan)
+    else:
+        with pytest.raises(m1.CampaignBlocked, match=message):
+            _run(custody_fixture, output, custody, plan)
+    monkeypatch.setattr(price_volume_model, "invoke_openrouter", lambda *a, **kw: pytest.fail("blocked call retransmitted"))
+    error_type = m1.UncertainDispatch if fault == "uncertain" else m1.CampaignBlocked
+    with pytest.raises(error_type, match=message):
+        _run(custody_fixture, output, custody, plan)
+    journal = m1.CampaignJournal(output)
+    assert len(attempted) == len(journal.read("dispatch_intent")) == expected
+    assert not journal.read("continuous_committed")
+
+
+@pytest.mark.parametrize(("fault", "status", "methods"), [
+    (None, "complete", ["GET", "POST"]),
+    ("alias", "complete", ["GET", "POST"]),
+    ("catalog", "worker_failed", ["GET"]),
+    ("response", "worker_failed", ["GET", "POST"]),
+])
+def test_native_transport_pins_route_without_live_network(tmp_path, monkeypatch, fault, status, methods):
+    import httpx
+
+    approved = native.APPROVAL
+    model, snapshot, route = (approved[key] for key in ("model", "model_snapshot", "endpoint"))
+    seen = []
+
+    def handle(request):
+        seen.append(request.method)
+        if request.method == "GET":
+            assert str(request.url) == f"https://openrouter.ai/api/v1/models/{model}/endpoints"
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json={"data": {"id": model, "endpoints": [{
+                "tag": route, "name": f"KT | {snapshot if fault != 'catalog' else model}", "provider_name": "KT",
+                "supported_parameters": ["max_tokens", "response_format", "structured_outputs", "reasoning"],
+                "context_length": approved["input_tokens_per_call"], "max_completion_tokens": 4096,
+                "pricing": {"prompt": "0.00000030", "completion": "0.000008"},
+            }]}})
+        assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer fixture-not-a-credential"
+        payload = json.loads(request.content)
+        assert payload["model"] == model and payload["provider"]["only"] == [route]
+        assert not payload["provider"]["allow_fallbacks"] and payload["provider"]["require_parameters"]
+        assert payload["provider"]["max_price"] == {"prompt": 0.35, "completion": 9.0, "request": 0}
+        assert payload["reasoning"] == {"effort": "medium", "exclude": True}
+        assert payload["max_tokens"] == approved["output_tokens_per_call"]
+        assert not payload["tools"] and not payload["plugins"]
+        return httpx.Response(200, json={
+            "id": "fixture", "model": model if fault == "alias" else snapshot, "provider": "Other" if fault == "response" else "KT",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.001},
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"action":"KEEP"}'}}],
+        })
+
+    client = httpx.AsyncClient
+
+    def stub_client(**kwargs):
+        assert kwargs["trust_env"] is False
+        return client(**kwargs, transport=httpx.MockTransport(handle))
+
+    monkeypatch.setattr(httpx, "AsyncClient", stub_client)
+    monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
+    result = price_volume_model.invoke_openrouter(
+        m1.BASELINE_AGENT, {"phase": "continuous_commit"},
+        runtime={"approval": approved, "reasoning_effort": "medium"}, worker_dir=tmp_path,
+    )
+    assert result["status"] == status and seen == methods
+    if status == "complete":
+        assert result["response_model"] == (model if fault == "alias" else snapshot)
+        assert result["provider_response_id"] == "fixture" and result["provider_cost_usd"] == "0.001"
+        assert (result["route"], result["catalog_attested_snapshot"], result["provider"]) == (route, snapshot, "KT")
+
+
+def test_tight_budget_stops_before_call_22_or_approval_of_20_only():
+    with pytest.raises(m1.CampaignBlocked, match="cannot reserve"):
+        price_volume_model.budget_reservation(native.APPROVAL, 21)
+    with pytest.raises(m1.CampaignBlocked, match="cannot reserve"):
+        price_volume_model.budget_reservation({**native.APPROVAL, "total_worker_seconds": 1800}, 20)

@@ -1,27 +1,33 @@
-"""Opt-in offline chronological research controller using the native evaluator.
+"""Chronological research controller using the native evaluator.
 
-The reveal adapter is trusted custody code, separate from the supplied fixture
-worker. The controller does not provision a paid route or execute orders.
+The fixture entry point remains offline. The private native adapter seals
+its own input custody and approval; neither path executes orders.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 import sqlite3
+import stat
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
 from core import price_volume_agents as m1
 from core.price_volume_episodes import ResearcherArtifact
+from core.price_volume_model import budget_reservation
 from core.price_volume_research import (
     BASE_COST_SCENARIO,
     INITIAL_EQUITY_USD,
@@ -103,11 +109,142 @@ def plan_replay(
     return {**plan, "plan_sha256": m1.content_hash(plan)}
 
 
+def paid_execution(output: Path) -> dict[str, str]:
+    """Bind a paid approval to one literal output and its independent claim directory."""
+    if not output.is_absolute() or not output.name or output != output.resolve():
+        raise ValueError("use a literal absolute paid output path, not an alias")
+    return {
+        "schema": "rsi-204-once/v1",
+        "output": str(output),
+        "journal": str(output / "events.sqlite3"),
+        "claim": str(output.with_name(f".{output.name}.rsi-204-claim")),
+    }
+
+
+def _regular_identity(path: Path) -> tuple[int, int]:
+    item = path.lstat()
+    if not stat.S_ISREG(item.st_mode) or item.st_nlink != 1:
+        raise m1.CampaignBlocked("paid claim and journal must be original plain files")
+    return item.st_dev, item.st_ino
+
+
+def _sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _paid_journal(output: Path, plan: dict[str, Any]):
+    binding = paid_execution(output)
+    digest = plan["plan_sha256"]
+    if plan.get("paid_execution") != binding or m1.content_hash(
+        {key: value for key, value in plan.items() if key != "plan_sha256"}
+    ) != digest:
+        raise m1.CampaignBlocked("paid execution does not match the approved output and digest")
+
+    claim = Path(binding["claim"])
+    database = Path(binding["journal"])
+    ledger = claim / "once.jsonl"
+    if not output.parent.is_dir() or claim != claim.resolve() or database != database.resolve():
+        raise m1.CampaignBlocked("paid claim and journal require literal paths in an existing parent directory")
+
+    if not claim.exists() and database.exists():
+        raise m1.CampaignBlocked("paid claim is missing for an existing journal; no restart")
+    try:
+        claim.mkdir(mode=0o700)
+    except FileExistsError:
+        fresh = False
+        if not stat.S_ISDIR(claim.lstat().st_mode):
+            raise m1.CampaignBlocked("paid claim path is not its original directory") from None
+        if not output.is_dir():
+            raise m1.CampaignBlocked(
+                "paid claim exists but its original journal directory is missing; no restart"
+            ) from None
+    else:
+        fresh = True
+        _sync_directory(claim.parent)
+
+    # Hold the sibling lock even if the output directory disappears.
+    with m1.campaign_lock(claim), m1.campaign_lock(output):
+        try:
+            if fresh:
+                nonce = uuid4().hex
+                journal = m1.CampaignJournal(output, create_identity={**plan, "paid_journal_id": nonce})
+                header = {"approved_plan": digest, "journal_id": nonce, "journal_inode": _regular_identity(database)}
+                with ledger.open("xb") as stream:
+                    stream.write(m1.canonical_json_bytes(header))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                for folder in (claim, output, output.parent):
+                    _sync_directory(folder)
+            identity = _regular_identity(database)
+            ledger_identity = _regular_identity(ledger)
+            if not fresh:
+                journal = m1.CampaignJournal(output)
+            with journal.connect() as connection:
+                if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise m1.CampaignBlocked("paid journal integrity check failed")
+            claimed = ledger.read_bytes()
+            rows = claimed.splitlines(keepends=True)
+            header = json.loads(rows[0])
+            nonce = header.get("journal_id") if isinstance(header, dict) else None
+            if not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce) or rows[0] != (
+                m1.canonical_json_bytes({"approved_plan": digest, "journal_id": nonce, "journal_inode": identity})
+            ):
+                raise m1.CampaignBlocked("paid claim does not match the approved digest or original journal")
+        except (OSError, sqlite3.Error, ValueError, IndexError) as exc:
+            raise m1.CampaignBlocked("paid claim or original journal is missing, incomplete or corrupt; no restart") from exc
+
+        def intent_marks():
+            return b"".join(
+                m1.canonical_json_bytes({"intent_sha256": m1.content_hash(event)})
+                for event in journal.read("dispatch_intent")
+            )
+
+        if claimed != rows[0] + intent_marks():
+            raise m1.CampaignBlocked("paid claim and journal dispatch history differ; no restart")
+
+        def mark_paid_intent() -> None:
+            nonlocal claimed
+            # The journal intent is already durable. Record the same prefix independently
+            # before transport, so restoring a stale journal cannot restore the budget.
+            if (
+                _regular_identity(database) != identity or _regular_identity(ledger) != ledger_identity
+                or ledger.read_bytes() != claimed
+            ):
+                raise m1.CampaignBlocked("paid claim or journal changed; no dispatch")
+            updated = rows[0] + intent_marks()
+            line = updated[len(claimed):]
+            if not updated.startswith(claimed) or len(line.splitlines()) != 1:
+                raise m1.CampaignBlocked("paid intent does not extend the claimed history")
+            with os.fdopen(os.open(ledger, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW), "wb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != ledger_identity:
+                    raise m1.CampaignBlocked("paid claim was replaced; no dispatch")
+                stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+            claimed = updated
+
+        yield journal, {**plan, "paid_journal_id": nonce}, mark_paid_intent
+
+
 class _Tape:
     """Verify old events in chronological order, appending only at the tail."""
 
-    def __init__(self, journal: m1.CampaignJournal):
+    def __init__(self, journal: m1.CampaignJournal, approval=None, before_dispatch=None, mark_paid_intent=None):
         self.journal = journal
+        self.approval = approval
+        self.before_dispatch = before_dispatch
+        self.mark_paid_intent = mark_paid_intent
+        self.dispatches = 0
+        self.provider_ids: set[str] = set()
+        self.dated_responses = 0
+        self.cost = Decimal(0)
+        self.tokens = 0
         self.events = journal.read()
         self.index = 0
         if any(event["sequence"] != i for i, event in enumerate(self.events, 1)):
@@ -134,12 +271,19 @@ class _Tape:
         worker: Callable[..., dict[str, Any]], limit: int, scratch: Path,
     ) -> dict[str, Any]:
         identity = {"call_id": call_id, "request_sha256": m1.content_hash(request)}
+        runtime = _FIXTURE_RUNTIME
+        budget = None
+        if self.approval is not None:
+            if self.dispatches >= limit:
+                raise m1.CampaignBlocked("continuous model call budget exhausted")
+            runtime = {"model": self.approval["model"], "reasoning_effort": "medium"}
+            budget = budget_reservation(self.approval, self.dispatches)
         if self.next_kind() == "reserved":
             if self.consume("reserved") != identity:
                 raise m1.CampaignBlocked("continuous dispatch reservation does not match")
             if self.next_kind() is not None:
                 intent = {**identity, "request": request, "agent": agent, "agent_hash": m1.agent_hash(agent),
-                          **_FIXTURE_RUNTIME, "budget_reservation": None}
+                          **runtime, "budget_reservation": budget}
                 if self.consume("dispatch_intent") != intent:
                     raise m1.CampaignBlocked("continuous dispatch intent does not match")
                 if self.next_kind() == "worker_started":
@@ -157,15 +301,17 @@ class _Tape:
                     raise m1.CampaignBlocked("unsettled dispatch precedes another event")
         elif self.next_kind() is not None:
             raise m1.CampaignBlocked("unexpected event before dispatch")
-        if len(self.journal.find("reserved", "call_id", call_id)) > 1 or len(
-            self.journal.find("dispatch_intent", "call_id", call_id)
-        ) > 1 or sum(len(self.journal.find(kind, "call_id", call_id)) for kind in _PROVIDER_EVENTS[1:]) > 1:
+        if any(len(self.journal.find(kind, "call_id", call_id)) > 1 for kind in (
+            "reserved", "dispatch_intent", *_PROVIDER_EVENTS,
+        )) or sum(len(self.journal.find(kind, "call_id", call_id)) for kind in _PROVIDER_EVENTS[1:]) > 1:
             raise m1.CampaignBlocked("duplicate continuous dispatch receipt")
 
         def detached_worker(agent, request, **kwargs):
             # Own both sides of the callback boundary: a reused fixture object
             # must not change earlier evidence or commitments after settlement.
             envelope = json.loads(m1.canonical_json_bytes({"agent": agent, "request": request}))
+            if self.mark_paid_intent is not None:
+                self.mark_paid_intent()
             result = worker(envelope["agent"], envelope["request"], **kwargs)
             return json.loads(m1.canonical_json_bytes(result))
 
@@ -174,18 +320,57 @@ class _Tape:
         result = m1._dispatch_once(
             self.journal, call_id=call_id, request=request, agent=agent, worker=detached_worker,
             runtime={
-                **_FIXTURE_RUNTIME, "worker_dir_factory": lambda: mkdtemp(dir=scratch),
+                **runtime, "worker_dir_factory": lambda: mkdtemp(dir=scratch),
+                **({"approval": self.approval} if self.approval is not None else {}),
                 "cleanup_worker_dirs": True,
             },
-            comparison_limit=limit,
+            comparison_limit=limit, before_dispatch=self.before_dispatch,
         )
         # A durable, metered return is not necessarily a successful response.
         if result.get("status") != "complete":
             raise m1.CampaignBlocked(f"continuous worker failed for {call_id}; no retry")
-        if result.get("provider_cost_usd") != "0":
-            raise m1.CampaignBlocked("offline fixture requires known zero provider cost")
+        if self.approval is None:
+            if result.get("provider_cost_usd") != "0":
+                raise m1.CampaignBlocked("offline fixture requires known zero provider cost")
+        else:
+            self._meter(result, budget)
         self.record("continuous_worker_receipt", {"call_id": call_id, "result_sha256": m1.content_hash(result)})
         return result
+
+
+    def _meter(self, result: dict[str, Any], budget: dict[str, Any]) -> None:
+        approval = self.approval
+        response_id = result.get("provider_response_id")
+        if (
+            not isinstance(response_id, str) or not response_id or response_id in self.provider_ids
+            or not isinstance(result.get("provider"), str) or not result["provider"]
+            or result.get("route") != approval["endpoint"]
+            or result.get("catalog_attested_snapshot") != approval["model_snapshot"]
+            or result.get("response_model") not in (approval["model"], approval["model_snapshot"])
+        ):
+            raise m1.CampaignBlocked("unknown, mismatched or duplicate native provider receipt; no retry")
+        try:
+            raw_cost = result["provider_cost_usd"]
+            if not isinstance(raw_cost, str):
+                raise ValueError
+            cost = Decimal(raw_cost)
+        except (InvalidOperation, KeyError, ValueError) as exc:
+            raise m1.CampaignBlocked("native provider cost is unknown; no retry") from exc
+        use = result["usage"]
+        elapsed = result.get("elapsed_seconds")
+        if (
+            type(elapsed) not in (int, float) or not 0 <= elapsed <= budget["seconds"]
+            or not cost.is_finite() or not 0 <= cost <= Decimal(budget["cost_upper_bound_usd"])
+            or use["input_tokens"] > budget["input_tokens"] or use["output_tokens"] > budget["output_tokens"]
+            or self.cost + cost > Decimal(approval["total_usd"])
+            or self.tokens + use["input_tokens"] + use["output_tokens"] > approval["total_tokens"]
+        ):
+            raise m1.CampaignBlocked("native worker usage exceeds the locked budget; no retry")
+        self.cost += cost
+        self.tokens += use["input_tokens"] + use["output_tokens"]
+        self.provider_ids.add(response_id)
+        self.dated_responses += result["response_model"] == approval["model_snapshot"]
+        self.dispatches += 1
 
 
 def _prefix(
@@ -343,21 +528,37 @@ def run_replay(
 ) -> dict[str, Any]:
     """Run the locked software exercise. No provider route is available here."""
     plan = plan_replay(warmup, windows, researcher)
+    return _run_locked(output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, fixture_worker, scratch)
+
+
+def _run_locked(
+    output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, worker, scratch,
+    approval=None, before_dispatch=None,
+):
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("continuous replay plan differs from the approved digest")
     agent = researcher.agent
-    output = Path(output).resolve()
+    output = Path(output) if approval is not None else Path(output).resolve()
     scratch = Path(scratch).resolve()
     if not scratch.is_dir() or scratch.is_relative_to(output) or output.is_relative_to(scratch):
-        raise ValueError("use an existing, separate disposable fixture scratch directory")
-    with m1.campaign_lock(output):
-        identity = m1.canonical_json_bytes(plan)
-        journal = m1.CampaignJournal(output, create_identity=plan if not (output / "events.sqlite3").is_file() else None)
-        tape = _Tape(journal)
+        raise ValueError("use an existing, separate disposable scratch directory")
+    def replay(journal, identity, mark_paid_intent=None):
+        tape = _Tape(journal, approval, before_dispatch, mark_paid_intent)
         observed = tape.consume("campaign_started")
-        if observed.get("schema_version") != 1 or m1.canonical_json_bytes(observed.get("identity")) != identity:
+        if (
+            observed.get("schema_version") != 1
+            or m1.canonical_json_bytes(observed.get("identity")) != m1.canonical_json_bytes(identity)
+        ):
             raise m1.CampaignBlocked("continuous journal identity differs from the locked plan")
-        return _run(tape, plan, windows, warmup, agent, reveal, fixture_worker, scratch)
+        return _run(tape, plan, windows, warmup, agent, reveal, worker, scratch)
+
+    if approval is not None:
+        with _paid_journal(output, plan) as (journal, identity, mark_paid_intent):
+            return replay(journal, identity, mark_paid_intent)
+
+    with m1.campaign_lock(output):
+        journal = m1.CampaignJournal(output, create_identity=plan if not (output / "events.sqlite3").is_file() else None)
+        return replay(journal, plan)
 
 
 def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
@@ -472,6 +673,16 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         "commitments_sha256": m1.content_hash(actions), "account_sha256": m1.content_hash(results),
         "fixed_p0_sha256": m1.content_hash(control),
     }
+    if tape.approval is not None:
+        terminal["route_evidence"] = {
+            "catalog_attested_snapshot": tape.approval["model_snapshot"],
+            "dated_response_model_count": tape.dated_responses,
+            "alias_response_model_count": tape.dispatches - tape.dated_responses,
+        }
+        terminal["metering"] = {
+            "settled_dispatches": tape.dispatches, "provider_cost_usd": str(tape.cost),
+            "input_plus_output_tokens": tape.tokens,
+        }
     tape.record("continuous_completed", terminal)
     if tape.next_kind() is not None:
         raise m1.CampaignBlocked("extra event after the verified campaign")
