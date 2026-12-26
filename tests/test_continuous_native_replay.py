@@ -47,6 +47,11 @@ def _worker_result(request, sequence):
             "metric": "max_drawdown", "direction": "decrease", "minimum_effect": 0.01, "prior_verdict": None,
         },
     }
+    feedback = request.get("sequential_feedback")
+    if feedback:
+        response["prediction"]["prior_verdict"] = feedback["hypothesis_outcome"]["verdict"]
+        if feedback["evidence_id"] not in response["evidence_ids"]:
+            response["evidence_ids"].append(feedback["evidence_id"])
     incumbent = request["incumbent_policy_hash"]
     if request["phase"] == "continuous_probe":
         choices = [n for n in (5, 10, 20) if n != PolicySpec().exit_sessions]
@@ -282,7 +287,11 @@ def test_native_run_uses_21_receipts_causal_prefix_and_continuous_account(
 
 
 def test_different_future_prefix_does_not_change_prior_native_requests(custody_fixture, tmp_path, monkeypatch):
-    corpus, _, _, prepare = custody_fixture
+    corpus, artifact, _, prepare = custody_fixture
+    # Exercise packet packing near the maximum researcher and prediction sizes.
+    agent = ResearcherArtifact.from_agent({**m1.BASELINE_AGENT, "research_notes": "x" * 5500})
+    artifact.write_bytes(agent.contents)
+    monkeypatch.setattr(native, "RESEARCHER", agent.sha256)
     before, plan_a = prepare("before", "output-a")
     last = native.QUARTERS[-1][1]
     with sqlite3.connect(corpus / "pit_bundle.sqlite3") as connection:
@@ -295,18 +304,67 @@ def test_different_future_prefix_does_not_change_prior_native_requests(custody_f
     after, plan_b = prepare("after", "output-b")
     # Rebuild the previous approved plan with its own exact lock.
     requests = []
+    truncated = []
 
-    def worker(agent, request, **kw):
-        requests.append(m1.canonical_json_bytes(request))
-        return _worker_result(request, len(requests))
+    # Inspect the actual strict-schema HTTP wire envelope, still fully offline.
+    import httpx
 
-    monkeypatch.setattr(price_volume_model, "invoke_openrouter", worker)
+    approved = native.APPROVAL
+
+    def handle(http_request):
+        if http_request.method == "GET":
+            return httpx.Response(200, json={"data": {"id": approved["model"], "endpoints": [{
+                "tag": approved["endpoint"], "name": f"KT | {approved['model_snapshot']}", "provider_name": "KT",
+                "supported_parameters": ["max_tokens", "response_format", "structured_outputs", "reasoning"],
+                "context_length": approved["input_tokens_per_call"], "max_completion_tokens": 4096,
+                "pricing": {"prompt": "0.00000030", "completion": "0.000008"},
+            }]}})
+        payload = json.loads(http_request.content)
+        requests.append(http_request.content)
+        envelope = json.loads(payload["messages"][1]["content"])
+        request = envelope["request"]
+        assert len(m1.canonical_json_bytes(envelope)) <= m1.MAX_REQUEST_BYTES
+        for arm in ("portfolio", "fixed_p0"):
+            for scenario in ("base", "stress"):
+                assert "mean_close_exposure" in request["settled_account"][arm][scenario]["diagnostics"]
+        if request["turn"] > 0:
+            prior = request["prior_decisions"][-1]
+            assert prior["outcome_evidence_id"] == request["settled_account"]["evidence_id"]
+            assert prior["hypothesis_outcome"] == request["settled_account"]["previous_prediction_outcome"]
+        feedback = request["sequential_feedback"]
+        schema = payload["response_format"]["json_schema"]["schema"]["properties"]
+        assert schema["prediction"]["properties"]["prior_verdict"]["enum"] == [
+            None if feedback is None else feedback["hypothesis_outcome"]["verdict"]
+        ]
+        if feedback:
+            assert feedback["evidence_id"] in schema["evidence_ids"]["items"]["enum"]
+        if request["probes"]:
+            measured = request["probes"][0]
+            assert measured["change"]["field"] == "exit_sessions"
+            assert measured["prediction"]["metric"] == "max_drawdown"
+            assert "buy_fills" in measured["metrics"]["base"]["diagnostics"]
+        truncated.extend(
+            entry for entry in (*request["prior_decisions"], *request["probes"]) if entry.get("rationale_truncated")
+        )
+        response = _worker_result(request, len(requests))
+        response["response"]["prediction"]["rationale"] = "Fixture rationale " + "調" * 970
+        return httpx.Response(200, json={
+            "id": response["provider_response_id"], "model": approved["model"], "provider": "KT",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.001},
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(response["response"], ensure_ascii=False)}}],
+        })
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(price_volume_model, "_openrouter_key", lambda: "fixture-not-a-credential")
     with monkeypatch.context() as patch:
         patch.setattr(native, "CORPUS", plan_a["custody"]["corpus"])
         first = _run(custody_fixture, tmp_path / "output-a", before, plan_a)
     prior = list(requests)
     requests.clear()
     second = _run(custody_fixture, tmp_path / "output-b", after, plan_b)
+    assert len(prior) == len(requests) == 21
+    assert truncated and all(len(row["prediction"]["rationale"].encode()) <= 256 for row in truncated)
     assert prior == requests and first["commitments"] == second["commitments"]
     assert first["settlements"][:-1] == second["settlements"][:-1]
     assert first["settlements"][-1]["input_prefix_sha256"] != second["settlements"][-1]["input_prefix_sha256"]

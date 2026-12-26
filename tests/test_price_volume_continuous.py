@@ -177,6 +177,11 @@ def _scripted(request):
             "metric": "max_drawdown", "direction": "decrease", "minimum_effect": 0.001, "prior_verdict": None,
         },
     }
+    feedback = request.get("sequential_feedback")
+    if feedback:
+        response["prediction"]["prior_verdict"] = feedback["hypothesis_outcome"]["verdict"]
+        if feedback["evidence_id"] not in response["evidence_ids"]:
+            response["evidence_ids"].append(feedback["evidence_id"])
     if request["phase"] == "continuous_probe":
         incumbent = request["incumbent_policy_hash"]
         if turn > 0:
@@ -191,7 +196,8 @@ def _scripted(request):
             assert first["eligible"], first
             assert request["probes"][1]["status"] == "duplicate"
             action, policy_hash = "ADOPT", first["policy_hash"]
-            response["evidence_ids"].append(first["evidence_id"])
+            if first["evidence_id"] not in response["evidence_ids"]:
+                response["evidence_ids"].append(first["evidence_id"])
         response.update(action=action, policy_hash=policy_hash)
         assert m1._worker_schema_for_request(request) == m1.CONTINUOUS_DECISION_SCHEMA
     return {
@@ -311,7 +317,8 @@ def test_ambiguous_dispatch_never_retries(tmp_path, replay_fixture):
     assert len(m1.CampaignJournal(output).read("dispatch_intent")) == 1
 
 
-def test_blocks_forged_future_choice_and_does_not_reveal_next(tmp_path, replay_fixture):
+@pytest.mark.parametrize("corrupt", ["future_citation", "wrong_verdict", "missing_feedback_citation"])
+def test_blocks_forged_future_choice_and_does_not_reveal_next(tmp_path, replay_fixture, corrupt):
     from core import price_volume_agents as m1
 
     data, _, windows, _, _ = replay_fixture
@@ -320,7 +327,14 @@ def test_blocks_forged_future_choice_and_does_not_reveal_next(tmp_path, replay_f
     def worker(agent, request, **kwargs):
         result = _scripted(request)
         if request["phase"] == "continuous_commit":
-            result["response"]["evidence_ids"].append("window:8:settled")
+            feedback = request["sequential_feedback"]
+            assert feedback is not None
+            if corrupt == "future_citation":
+                result["response"]["evidence_ids"].append("window:8:settled")
+            elif corrupt == "wrong_verdict":
+                result["response"]["prediction"]["prior_verdict"] = None
+            else:
+                result["response"]["evidence_ids"].remove(feedback["evidence_id"])
         return result
 
     def reveal(end):
@@ -437,6 +451,37 @@ def test_refuses_wrong_plan_or_exposed_future_rows(tmp_path, replay_fixture):
     assert windows[0].sessions[-1] < data["sessions"][-1]
 
 
+def test_window_diagnostics_project_only_quarter_receipts(crossing_market):
+    from core.selection.continuous import Window, _evaluate, _window_metrics
+
+    sessions = crossing_market["sessions"]
+    start, first, end = sessions[200], sessions[201], sessions[205]
+    window = Window(sessions[201:206], "a" * 64)
+    results = _evaluate(
+        _prefix(crossing_market, end), (PolicyActivation(start, PolicySpec()),), start, end, True,
+    )
+    for scenario, reduced in _window_metrics(results, window).items():
+        row = results[scenario]
+        diag = reduced["diagnostics"]
+        marks = [mark for mark in row["daily_equity"] if first <= mark["date"] <= end]
+        fills = [fill for fill in row["fills"] if first <= fill["date"] <= end]
+        assert len(fills) < len(row["fills"])  # prior quarter BUY must not be charged again
+        assert diag["buy_fills"] == sum(fill["side"] == "BUY" for fill in fills)
+        assert diag["sell_fills"] == sum(fill["side"] == "SELL" for fill in fills)
+        assert diag["mean_close_exposure"] == pytest.approx(sum(mark["exposure"] for mark in marks) / len(marks))
+        assert diag["end_cash_usd"] == row["continuity"]["cash_cents"] / 100
+        assert diag["end_open_positions"] == len(row["open_positions"])
+        assert diag["turnover_over_window_open_equity"] == pytest.approx(
+            sum(fill["gross_value"] for fill in fills) / reduced["metrics"]["initial_equity"]
+        )
+        assert diag["friction_usd"] == pytest.approx(sum(
+            fill[k] for fill in fills for k in ("spread_cost_usd", "market_impact_cost_usd", "commission_usd")
+        ))
+        assert sum(diag["prior_close_spy_regime_sessions"].values()) == len(window.sessions)
+        assert diag["last_evaluated_signal_close_spy_regime"] == row["continuity"]["prior_close_spy_regime"]
+        assert "signal_funnel" not in diag  # no synthetic counts for unrecorded opportunities
+
+
 def test_probe_after_abstention_compares_equal_entry_permission(tmp_path, price_volume_market_factory):
     from core import price_volume_agents as m1
     from core.price_volume_episodes import ResearcherArtifact
@@ -475,6 +520,10 @@ def test_probe_after_abstention_compares_equal_entry_permission(tmp_path, price_
                     "metric": "cagr", "direction": "increase", "minimum_effect": 0.001, "prior_verdict": None,
                 },
             }
+            feedback = request["sequential_feedback"]
+            result["response"]["prediction"]["prior_verdict"] = feedback["hypothesis_outcome"]["verdict"]
+            if feedback["evidence_id"] not in result["response"]["evidence_ids"]:
+                result["response"]["evidence_ids"].append(feedback["evidence_id"])
         return result
 
     result = run(worker=worker)
@@ -591,7 +640,7 @@ def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixtu
     def worker(agent, request, **kwargs):
         turn = request["turn"]
         if request["phase"] == "continuous_commit":
-            packets[turn] = request["settled_account"]
+            packets[turn] = request
         result = _scripted(request)
         if request["phase"] == "continuous_commit" and turn:
             action = actions[turn]
@@ -632,7 +681,14 @@ def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixtu
                 for scenario in ("base", "stress")
             }
         if intermediate:
-            assert packets[index + 1]["previous_prediction_outcome"] == outcome
+            packet = packets[index + 1]
+            assert packet["settled_account"]["previous_prediction_outcome"] == outcome
+            prior = packet["prior_decisions"][-1]
+            assert prior["action"] == action
+            assert prior["prediction"] == commitment["choice"]["prediction"]
+            assert prior["outcome_evidence_id"] == receipt["evidence_id"]
+            assert prior["hypothesis_outcome"] == outcome
+            assert packet["incumbent_entries_enabled"] == (action != "ABSTAIN")
     assert no_change == {
         index: {"verdict": "inconclusive", "signed_effects": {}, "reason": "unchanged_action"}
         for index in (1, 2, 4, 6, 7)

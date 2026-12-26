@@ -12,11 +12,13 @@ import platform
 import re
 import sqlite3
 import stat
+from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from math import fsum
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
@@ -433,7 +435,10 @@ def _window_metrics(results: dict[str, Any], window: Window) -> dict[str, Any]:
         earlier = [mark for mark in row["daily_equity"] if mark["date"] < first]
         opening = earlier[-1]["equity"] if earlier else INITIAL_EQUITY_USD
         start = earlier[-1]["date"] if earlier else first
-        marks = [mark["equity"] for mark in row["daily_equity"] if mark["date"] >= first]
+        daily = [mark for mark in row["daily_equity"] if first <= mark["date"] <= end]
+        marks = [mark["equity"] for mark in daily]
+        fills = [fill for fill in row["fills"] if first <= fill["date"] <= end]
+        trades = [trade for trade in row["metrics"]["closed_trades"] if first <= trade["exit_date"] <= end]
         elapsed = (date.fromisoformat(end) - date.fromisoformat(start)).days
         ratio = marks[-1] / opening
         high = opening
@@ -447,7 +452,25 @@ def _window_metrics(results: dict[str, Any], window: Window) -> dict[str, Any]:
                 "cagr": ratio ** (365.25 / elapsed) - 1.0 if elapsed else None,
                 "max_drawdown": drawdown, "total_return": ratio - 1.0,
                 "initial_equity": opening, "final_equity": marks[-1],
-                "closed_trade_count": sum(fill["side"] == "SELL" and fill["date"] >= first for fill in row["fills"]),
+                "closed_trade_count": sum(fill["side"] == "SELL" for fill in fills),
+            },
+            "diagnostics": {
+                "buy_fills": sum(fill["side"] == "BUY" for fill in fills),
+                "sell_fills": sum(fill["side"] == "SELL" for fill in fills),
+                "exit_counts": dict(Counter(trade["exit_reason"] for trade in trades)),
+                "skipped_entry_counts": dict(Counter(
+                    entry["reason"] for entry in row["skipped_entries"] if first <= entry["date"] <= end
+                )),
+                "mean_close_exposure": fsum(mark["exposure"] for mark in daily) / len(daily),
+                "end_cash_usd": row["continuity"]["cash_cents"] / 100,
+                "end_open_positions": len(row["open_positions"]),
+                "turnover_over_window_open_equity": fsum(fill["gross_value"] for fill in fills) / opening,
+                "friction_usd": fsum(
+                    fill[key] for fill in fills
+                    for key in ("spread_cost_usd", "market_impact_cost_usd", "commission_usd")
+                ),
+                "prior_close_spy_regime_sessions": dict(Counter(mark["prior_close_spy_regime"] for mark in daily)),
+                "last_evaluated_signal_close_spy_regime": row["continuity"]["prior_close_spy_regime"],
             },
         }
     return reduced
@@ -465,6 +488,7 @@ def _complete(results: dict[str, Any]) -> bool:
 def _request(
     phase: str, turn: int, settled: dict[str, Any], history: list[dict[str, Any]],
     incumbent: PolicySpec, probes: list[dict[str, Any]], slot: int | None = None,
+    *, incumbent_entries_enabled: bool, agent: dict[str, Any],
 ) -> dict[str, Any]:
     # No plan digest, future calendar, filenames, data/availability counts or
     # results from unrevealed windows ever enter the research worker request.
@@ -472,26 +496,80 @@ def _request(
         m1.policy_hash(incumbent): incumbent.settings(),
         **{p["policy_hash"]: p["policy"] for p in probes if p["status"] == "measured"},
     }
-    return m1._context({
+    prior = history[-2:]
+    last_probe = next((probe for probe in reversed(probes) if probe["status"] == "measured"), None)
+    last = last_probe if last_probe is not None else prior[-1] if prior else None
+    feedback = None if last is None else {
+        "evidence_id": last["evidence_id"] if last_probe is not None else last["outcome_evidence_id"],
+        "hypothesis_outcome": last["hypothesis_outcome"],
+    }
+    fields = {
         "phase": phase, "experiment_contract": m1.CONTINUOUS_CONTRACT, "turn": turn, "probe_slot": slot,
         "instruction": (
             "Propose one legal field change to a listed measured parent. Probe only settled history."
             if phase == "continuous_probe" else
             "Commit KEEP (incumbent), ADOPT (one eligible measured policy), or ABSTAIN (no new entries). "
             "KEEP reenables incumbent entries. Exits and committed next-open orders remain active. "
-            "Cite shown evidence and make a falsifiable prediction against keeping the current action."
+            "Cite shown evidence and predict against continuing the previous policy and entry permission. "
+            "An unchanged effective action has no distinct directional counterfactual."
         ),
         "settled_account": settled,
-        "prior_decisions": history[-2:],
+        "diagnostic_scope": (
+            "Each base/stress row covers the stated settled window only, including inherited positions. "
+            "Fills, exit and skip counts and friction are dated in-window; end cash and positions are carried "
+            "as-of close. Probes are retrospective sidecars with entries enabled, not deployed portfolio results. "
+            "The last evaluated signal-close SPY regime uses the existing 200-session filter. "
+            "Full signal funnel/feature attribution is not recorded; executed and skipped entries are not all opportunities."
+        ),
+        "prior_decisions": prior,
+        "sequential_feedback": feedback,
+        "incumbent_entries_enabled": incumbent_entries_enabled,
         "probes": probes,
         "incumbent_policy_hash": m1.policy_hash(incumbent),
         "allowed_parent_policy_hashes": list(cards),
         "measured_policies": cards,
-        "evidence_ids": [settled["evidence_id"], *(p["evidence_id"] for p in probes),
-                         *(event["evidence_id"] for event in history[-2:])],
-        "hypothesis_contract": m1.HYPOTHESIS_CONTRACT,
+        "hypothesis_contract": {
+            **m1.HYPOTHESIS_CONTRACT,
+            "feedback": (
+                "When sequential_feedback exists, cite its evidence_id and echo its hypothesis_outcome verdict. "
+                "Use the prior experiment or committed decision as evidence, not as your new prediction. "
+                "Retaining or abstaining is valid."
+            ),
+        },
         "allowed_changes": {k: list(v) for k, v in m1.STRATEGY_GRAMMAR.items()},
-    })
+    }
+
+    def packet():
+        fields["evidence_ids"] = list(dict.fromkeys([
+            settled["evidence_id"], *(p["evidence_id"] for p in probes),
+            *(key for event in fields["prior_decisions"] for key in (
+                event["evidence_id"], event["outcome_evidence_id"],
+            )),
+        ]))
+        return m1._context(fields)
+
+    request = packet()
+
+    def fits():
+        return len(m1.canonical_json_bytes({"agent": agent, "request": request})) <= m1.MAX_REQUEST_BYTES
+
+    # Keep the most recent matched outcome and all current probe evidence. Drop
+    # only the optional older decision and shorten long rationale text if needed.
+    if not fits() and len(prior) > 1:
+        fields["prior_decisions"] = prior[-1:]
+        fields["omitted_older_decisions"] = 1
+        request = packet()
+    if not fits():
+        fields = json.loads(m1.canonical_json_bytes(fields))
+        for record in (*fields["prior_decisions"], *fields["probes"]):
+            prediction = record.get("prediction")
+            if prediction is not None and len(prediction["rationale"].encode()) > 256:
+                prediction["rationale"] = prediction["rationale"].encode()[:256].decode("utf-8", errors="ignore")
+                record["rationale_truncated"] = True
+        request = packet()
+    if not fits():
+        raise m1.CampaignBlocked("required continuous evidence exceeds the frozen 16 KiB limit")
+    return request
 
 
 def _output(result: dict[str, Any]) -> Any:
@@ -508,7 +586,7 @@ def _choice(raw: object, request: dict[str, Any], probes: list[dict[str, Any]]) 
         or len(set(evidence)) != len(evidence) or not set(evidence) <= set(request["evidence_ids"])
     ):
         raise m1.InvalidWorkerOutput("choice cites evidence outside the revealed decision context")
-    m1._validate_prediction(raw["prediction"], None, evidence)
+    m1._validate_prediction(raw["prediction"], request.get("sequential_feedback"), evidence)
     action, key = raw["action"], raw["policy_hash"]
     incumbent = request["incumbent_policy_hash"]
     if (action == "KEEP" and key == incumbent) or (action == "ABSTAIN" and key is None):
@@ -612,6 +690,16 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             "account_sha256": m1.content_hash(results), "p0_sha256": m1.content_hash(control),
         }
         tape.record("continuous_settled", receipt)
+        if actions:
+            committed = actions[-1]
+            history.append({
+                "evidence_id": committed["evidence_id"], "as_of": committed["as_of"],
+                "action": committed["choice"]["action"], "policy": committed["policy"],
+                "prediction": committed["choice"]["prediction"],
+                "decision_evidence_ids": committed["choice"]["evidence_ids"],
+                "outcome_evidence_id": settled["evidence_id"], "outcome_end": end,
+                "hypothesis_outcome": feedback,
+            })
         receipts.append(receipt)
         previous = results
         if not intermediate:
@@ -622,7 +710,10 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         seen = {m1.policy_hash(incumbent)}
         for slot in (1, 2):
             evidence_id = f"window:{index}:probe:{slot}"
-            request = _request("continuous_probe", index, settled, history, incumbent, probes, slot)
+            request = _request(
+                "continuous_probe", index, settled, history, incumbent, probes, slot,
+                incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent,
+            )
             raw = _output(tape.dispatch(evidence_id, request, agent, worker, plan["max_dispatches"], scratch))
             parents = {key: PolicySpec(**policy) for key, policy in request["measured_policies"].items()}
             parent, candidate, reason = m1._resolve_sequential_action(raw, request, parents)
@@ -640,10 +731,13 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                     )
                     candidate_metrics = _probe_metrics(*args, candidate)
                     score = research_utility(baseline, candidate_metrics)
+                    field = next(iter(raw["changes"]))
                     probe = {
                         "evidence_id": evidence_id, "status": "measured", "policy_hash": key,
                         "parent_policy_hash": m1.policy_hash(parent), "policy": candidate.settings(),
                         "reason": score["reason"], "metrics": candidate_metrics,
+                        "change": {"field": field, "from": parent.settings()[field], "to": candidate.settings()[field]},
+                        "prediction": raw["prediction"],
                         "eligible": score["reason"] == "eligible",
                         "hypothesis_outcome": m1._hypothesis_outcome(
                             {"response": raw}, research_utility(parent_metrics, candidate_metrics),
@@ -652,7 +746,10 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             tape.record("continuous_probe", probe)
             probes.append(probe)
 
-        request = _request("continuous_commit", index, settled, history, incumbent, probes)
+        request = _request(
+            "continuous_commit", index, settled, history, incumbent, probes,
+            incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent,
+        )
         raw = _output(tape.dispatch(f"window:{index}:choice", request, agent, worker, plan["max_dispatches"], scratch))
         try:
             action, chosen = _choice(raw, request, probes)
@@ -666,11 +763,6 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         }
         tape.record("continuous_committed", record)
         actions.append(record)
-        history.append({
-            "evidence_id": record["evidence_id"], "as_of": end, "action": action,
-            "prediction": raw["prediction"], "settled_evidence_id": settled["evidence_id"],
-            "previous_prediction_outcome": feedback,
-        })
         prior_schedule = schedule
         schedule += (PolicyActivation(record["activation"], chosen, allow_entries=action != "ABSTAIN"),)
 
