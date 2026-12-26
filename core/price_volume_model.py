@@ -159,12 +159,16 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     approval = runtime["approval"]
     seconds = approval["seconds_per_call"]
     started = monotonic()
+    native = request.get("phase") in {"continuous_probe", "continuous_commit"}
 
     async def complete():
-        async with httpx.AsyncClient(base_url="https://openrouter.ai/api/v1/", timeout=seconds) as client:
+        options = {"trust_env": False} if native else {}
+        async with httpx.AsyncClient(base_url="https://openrouter.ai/api/v1/", timeout=seconds, **options) as client:
             catalog = await client.get(f"models/{approval['model']}/endpoints")
             catalog.raise_for_status()
             provider = _openrouter_route(catalog.json(), approval)
+            if native and (not isinstance(provider, str) or not provider):
+                raise ValueError("the verified OpenRouter route lacks a provider identity")
             response = await client.post(
                 "chat/completions",
                 headers={"Authorization": f"Bearer {_openrouter_key()}"},
@@ -217,6 +221,11 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
             accepted_models = {approval["model"], approval.get("model_snapshot", approval["model"])}
             if payload.get("model") not in accepted_models or payload.get("provider") != provider:
                 return {**result, "provider_reason": "unexpected_model_or_provider"}
+            if native:
+                result.update(
+                    route=approval["endpoint"], catalog_attested_snapshot=approval.get("model_snapshot"),
+                    response_model=payload["model"],
+                )
             usage = payload.get("usage")
             if not isinstance(usage, dict):
                 return {**result, "provider_reason": "missing_usage"}

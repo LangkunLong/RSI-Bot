@@ -61,3 +61,6 @@ exclude_lines = [
     "if __name__ == .__main__.:",
     "raise NotImplementedError",
 ]
+
+[tool.setuptools.package-data]
+"scripts.research_replay" = ["frozen-v1.zip"]

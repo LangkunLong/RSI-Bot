@@ -7,7 +7,7 @@ not collect market data, call a model, send an order or change the #189 study.
 ## Run the dashboard offline
 
 Start in a trusted source checkout with the [prepared Python environment](../README.md#setup-and-offline-checks).
-The generator uses the project's test data and the pinned evaluator code. It writes a
+The generator uses pinned synthetic test data and evaluator code. It writes a
 new synthetic journal; the renderer accepts a trusted, frozen copy only. Keep the
 journal and rendered output outside Git.
 
@@ -44,7 +44,28 @@ digest of the exact source-file hash map. The ZIP's journal digest was
 `369c38dc20d097ac60714dc3fc468b84be5ecf9fd92bfc16151765658299d891`;
 generated SQLite bytes can differ between SQLite versions. The tests assert the
 receipt bindings, unchanged journal bytes and rows, and semantic golden results.
-No binary or generated dashboard is checked in.
+No journal, receipt or generated dashboard is checked in.
+
+### Frozen source lane
+
+Generation and projection run in a separate Python process from the bytes of
+[`frozen-v1.zip`](../scripts/research_replay/frozen-v1.zip), a small source-only
+archive of 16 files at [`f2f10ff`](https://github.com/LangkunLong/RSI-Bot/tree/f2f10ff0b7ffd2bf9c8c292b7dae09aa8ecae66f)
+(tree `245dd0274656ee0e78586cb2af98d404c1cb6b93`). That revision contains the
+replay tools and fixture imports as well as all nine hashed evaluator files,
+which are byte-identical to `1c2d51e`. The archive was produced with
+`git archive --format=zip` and that revision plus the exact file paths listed
+inside it; each file can be verified independently with
+`git show f2f10ff:<path>`. Its pinned archive SHA-256 is
+`96df25414b869c0fafea193f2868927aee12f81048d913847087736451816858`.
+
+Missing or changed archive bytes stop the replay. The original evaluator and
+journal/receipt checks are unchanged inside the archive; neither Git history nor
+a network fetch is needed to run it. The child uses the prepared environment's
+dependencies, not imports of the evolving backtester. The archive is an
+immutable reference, not a second maintained engine. The current renderer and
+paper-journal verifier remain separate; the archive is only for the historical
+synthetic replay, not paper or forward collection or settlement.
 
 In the fixture, 20 sessions produce six evaluator receipts and settled feedback;
 no follow-up ran. The candidate's drawdown improvement over P0 is 0 percentage
