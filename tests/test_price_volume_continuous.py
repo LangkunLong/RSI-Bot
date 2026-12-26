@@ -12,6 +12,9 @@ from core.price_volume_research import (
 )
 
 
+from scripts.research_replay import _frozen
+
+
 def _prefix(data, end):
     return {
         **data,
@@ -52,6 +55,41 @@ def test_schedule_retains_legacy_parity_and_commits_pending_intents(crossing_mar
     assert intermediate["pending_intents"]["entries"][0]["intent_id"] == f"{cut}:BUY:BBB"
     assert intermediate["fills"] == continuous["fills"][:1]
     assert intermediate["daily_equity"] == continuous["daily_equity"][:1]
+
+
+@pytest.mark.parametrize("stress", [False, True])
+def test_same_policy_matches_the_untouched_v1_evaluator(crossing_market, stress):
+    # A second wrapper over the current loop cannot detect shared drift.
+    # Reconstruct this same market and receipt in the archived v1 process.
+    program = """
+from core.price_volume_agents import canonical_json_bytes
+from core.price_volume_research import BASE_COST_SCENARIO, STRESS_COST_SCENARIO, PolicySpec, evaluate_policy
+from tests.conftest import price_volume_market_factory
+
+data = price_volume_market_factory.__wrapped__()(
+    sessions=232,
+    close_overrides={("AAA", 192): 15, ("AAA", 199): 22, ("BBB", 200): 43, ("AAA", 201): 18},
+    volume_overrides={("AAA", 199): 1800, ("BBB", 200): 1800},
+)
+answer = evaluate_policy(
+    data, PolicySpec(), start=data["sessions"][200], end=data["sessions"][211],
+    friction_scenario=STRESS_COST_SCENARIO if sys.argv[1] == "stress" else BASE_COST_SCENARIO,
+)
+sys.stdout.buffer.write(canonical_json_bytes(answer))
+"""
+    archived = _frozen._run(program, "stress" if stress else "base")
+    data = crossing_market
+    start, end = data["sessions"][200], data["sessions"][211]
+    scenario = STRESS_COST_SCENARIO if stress else BASE_COST_SCENARIO
+    p0 = PolicySpec()
+    fixed = evaluate_policy(data, p0, start=start, end=end, friction_scenario=scenario)
+    carried = evaluate_policy_schedule(
+        _prefix(data, end), (PolicyActivation(start, p0),),
+        start=start, end=end, boundary=False, friction_scenario=scenario,
+    )
+    assert archived["fills"] and archived["daily_equity"]
+    assert carried.pop("continuity")["cash_cents"] == round(archived["last_valuation"]["cash"] * 100)
+    assert carried == fixed == archived
 
 
 def test_switch_changes_only_next_close_actions_and_preserves_prior_pending_buy(crossing_market):

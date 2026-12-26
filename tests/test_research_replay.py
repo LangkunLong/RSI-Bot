@@ -13,6 +13,7 @@ import sys
 import pytest
 
 from core.price_volume_agents import canonical_json_bytes, content_hash
+from scripts.research_replay import _frozen
 from scripts.research_replay.generate import generate
 from scripts.research_replay.project import KEYS, SOURCE_REVISION, SOURCE_TREE, snapshot
 
@@ -299,6 +300,18 @@ def test_optimized_python_still_generates_settled_fixture(tmp_path):
     assert snapshot(output / "events.sqlite3")["status"] == "settled"
 
 
+@pytest.mark.parametrize("run", [generate, snapshot])
+def test_missing_or_changed_frozen_source_fails_closed(run, tmp_path, monkeypatch):
+    archive = tmp_path / "frozen.zip"
+    monkeypatch.setattr(_frozen, "_ARCHIVE", archive)
+    with pytest.raises(FileNotFoundError):
+        run(tmp_path / "journal")
+    archive.write_bytes(b"not the pinned archive")
+    with pytest.raises(ValueError, match="source archive does not match"):
+        run(tmp_path / "journal")
+    assert not (tmp_path / "journal").exists()
+
+
 def test_receipt_before_final_capture_is_rejected(database, tmp_path):
     def mutate(original):
         reordered = original[:20] + [original[21], original[20]] + original[22:]
@@ -311,18 +324,24 @@ def test_receipt_before_final_capture_is_rejected(database, tmp_path):
     assert view["reason"] == "Capture and settlement event phases are out of order."
 
 
-def test_valid_other_hypothesis_cannot_be_mislabeled(database, tmp_path, monkeypatch):
-    from scripts.research_replay import generate as generator
+def test_valid_other_hypothesis_cannot_be_mislabeled(database, tmp_path):
+    # Patch the exact original generator in the isolated child, not the
+    # current renderer or its verified replay output.
+    program = """
+from pathlib import Path
+from scripts.research_replay import generate as generator
 
-    original = generator._inputs
+original = generator._inputs
 
-    def inputs(*args):
-        warmup, plan = original(*args)
-        plan["prediction"].update(metric="closed_trades", direction="increase", minimum_effect=1)
-        return warmup, plan
+def inputs(*args):
+    warmup, plan = original(*args)
+    plan["prediction"].update(metric="closed_trades", direction="increase", minimum_effect=1)
+    return warmup, plan
 
-    monkeypatch.setattr(generator, "_inputs", inputs)
-    alternate = generate(tmp_path / "other-hypothesis")
+generator._inputs = inputs
+print(json.dumps(str(generator.generate(Path(sys.argv[1])))))
+"""
+    alternate = Path(_frozen._run(program, str(tmp_path / "other-hypothesis")))
     assert rows(alternate)[-1][1] == "shadow_feedback"  # A valid settled journal, outside this display's scope.
     assert snapshot(database)["status"] == "settled"
     view = snapshot(alternate)
