@@ -47,6 +47,11 @@ MAX_DECISIONS = 8
 _MAX_PROBE_ATTEMPTS = 2
 _OPTIONAL_FIXTURE_MODE = "offline_optional_fixture/v2"
 NATIVE_OPTIONAL_MODE = "native_optional_development_replay/v2"
+NATIVE_RECOVERY_MODE = "native_optional_development_replay/v3"
+RECOVERY_POLICY = {"max_calls_per_decision": 3, "max_corrections_per_decision": 1,
+                   "invalid_commitment_fallback": "carry_forward"}
+_CORRECTION_REASON_CHARS = 128
+_NO_VALID_COMMITMENT = "NO_VALID_COMMITMENT"
 _FIXTURE_RUNTIME = {"model": "offline-fixture", "reasoning_effort": "none"}
 _HASH = re.compile(r"[a-f0-9]{64}")
 _PROVIDER_EVENTS = ("worker_started", "worker_settled", "worker_failed")
@@ -525,10 +530,31 @@ def _complete(results: dict[str, Any]) -> bool:
     return all(row["status"] == "complete" for row in results.values())
 
 
+def _correction_request(request: dict[str, Any], call_id: str, reason: str) -> dict[str, Any]:
+    """Ask for a new decision, retaining precisely the already revealed evidence."""
+    return m1._context({
+        **request,
+        "phase": "continuous_commit",
+        "probe_slot": None,
+        "remaining_probe_attempts": 0,
+        "instruction": (
+            "The prior commitment failed validation. Return one new commitment using the same evidence "
+            "and copy the new context hash. Choose KEEP with the incumbent hash, ADOPT with an eligible "
+            "measured hash and its evidence ID, or ABSTAIN with a null hash. No probe is available."
+        ),
+        "correction": {
+            "original_call_id": call_id,
+            "original_context_sha256": request["context_sha256"],
+            "validation_reason": reason[:_CORRECTION_REASON_CHARS],
+        },
+    })
+
+
 def _request(
     phase: str, turn: int, settled: dict[str, Any], history: list[dict[str, Any]],
     incumbent: PolicySpec, probes: list[dict[str, Any]], slot: int | None = None,
     *, incumbent_entries_enabled: bool, agent: dict[str, Any], optional_probes: bool = False,
+    recover_commitments: bool = False,
 ) -> dict[str, Any]:
     # No plan digest, future calendar, filenames, data/availability counts or
     # results from unrevealed windows ever enter the research worker request.
@@ -538,7 +564,8 @@ def _request(
     }
     prior = history[-2:]
     last_probe = next((probe for probe in reversed(probes) if probe["status"] == "measured"), None)
-    last = last_probe if last_probe is not None else prior[-1] if prior else None
+    previous_carry = recover_commitments and settled.get("previous_boundary_disposition") == _NO_VALID_COMMITMENT
+    last = last_probe if last_probe is not None else prior[-1] if prior and not previous_carry else None
     feedback = None if last is None else {
         "evidence_id": last["evidence_id"] if last_probe is not None else last["outcome_evidence_id"],
         "hypothesis_outcome": last["hypothesis_outcome"],
@@ -631,6 +658,19 @@ def _request(
                 "decision_impact for a probe). Keep context_sha256, evidence_ids and prediction at the top level."
             )
 
+    if recover_commitments:
+        # Describe units and the current state, not which decision to make.
+        unchanged = "KEEP" if incumbent_entries_enabled else "ABSTAIN"
+        fields["hypothesis_contract"]["minimum_effect"] += (
+            f" Use an unsigned magnitude; direction is separate. With the current entry permission, "
+            f"only {unchanged} leaves both policy and permission unchanged and may use zero."
+        )
+        if previous_carry:
+            fields["hypothesis_contract"]["feedback"] += (
+                " The immediately preceding window had no valid model commitment or forecast. "
+                "Older decisions are history, not the latest forecast verdict."
+            )
+
     def packet():
         fields["evidence_ids"] = list(dict.fromkeys([
             settled["evidence_id"], *(p["evidence_id"] for p in probes),
@@ -643,7 +683,15 @@ def _request(
     request = packet()
 
     def fits():
-        return len(m1.canonical_json_bytes({"agent": agent, "request": request})) <= m1.MAX_REQUEST_BYTES
+        candidates = [request]
+        if recover_commitments and phase == m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE:
+            # Reserve room for a correction without dropping or adding any evidence.
+            candidates.append(_correction_request(request, f"window:{turn}:decision:{slot}",
+                                                  "x" * _CORRECTION_REASON_CHARS))
+        return all(
+            len(m1.canonical_json_bytes({"agent": agent, "request": candidate})) <= m1.MAX_REQUEST_BYTES
+            for candidate in candidates
+        )
 
     # Keep the most recent matched outcome and all current probe evidence. Drop
     # only the optional older decision and shorten long rationale text if needed.
@@ -754,10 +802,12 @@ def _run_locked(
 ):
     if plan.get("mode") == _OPTIONAL_FIXTURE_MODE and (approval is not None or before_dispatch is not None):
         raise m1.CampaignBlocked("optional probes are an offline fixture only")
-    if plan.get("mode") == NATIVE_OPTIONAL_MODE and (
+    if plan.get("mode") in (NATIVE_OPTIONAL_MODE, NATIVE_RECOVERY_MODE) and (
         approval is None or plan.get("approval") != approval or before_dispatch is None
     ):
         raise m1.CampaignBlocked("native optional replay requires its locked approval and preflight")
+    if plan.get("mode") == NATIVE_RECOVERY_MODE and plan.get("commitment_recovery") != RECOVERY_POLICY:
+        raise m1.CampaignBlocked("native recovery requires the locked correction and fallback policy")
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("continuous replay plan differs from the approved digest")
     agent = researcher.agent
@@ -784,8 +834,44 @@ def _run_locked(
         return replay(journal, plan)
 
 
+def _choose_with_recovery(
+    tape, plan, index, used, call_id, request, result, raw, probes, agent, worker, scratch,
+):
+    """Resolve a settled rejection without accepting it or revealing more data."""
+    limit = plan["max_dispatches"]
+    corrected = False
+    while True:
+        try:
+            action, chosen = _choice(raw, request, probes)
+        except m1.InvalidWorkerOutput as exc:
+            wire = _output(result)
+            if (
+                not isinstance(wire, dict) or wire.get("context_sha256") != request["context_sha256"]
+                or not isinstance(raw, dict) or raw.get("action") not in ("KEEP", "ADOPT", "ABSTAIN")
+            ):
+                # Only a recognized commitment to this context can be repaired
+                # or carried, including on forced and corrective responses.
+                tape.record("continuous_blocked_choice", {"window": index, "reason": str(exc)})
+                raise m1.CampaignBlocked("invalid continuous choice; further revelation is blocked") from exc
+            tape.record("continuous_rejected_commitment", {
+                "window": index, "call_id": call_id, "context_sha256": request["context_sha256"],
+                "result_sha256": m1.content_hash(result), "reason": str(exc),
+            })
+            if corrected or used >= RECOVERY_POLICY["max_calls_per_decision"] or tape.dispatches >= limit:
+                disposition = "correction_rejected" if corrected else "no_correction_slot"
+                return None, None, call_id, raw, disposition
+            request = _correction_request(request, call_id, str(exc))
+            call_id = f"window:{index}:correction"
+            result = tape.dispatch(call_id, request, agent, worker, limit, scratch)
+            raw = _output(result)
+            corrected = True
+        else:
+            return action, chosen, call_id, raw, "corrected" if corrected else "first_pass"
+
+
 def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
-    native_optional = plan["mode"] == NATIVE_OPTIONAL_MODE
+    recovery = plan["mode"] == NATIVE_RECOVERY_MODE
+    native_optional = recovery or plan["mode"] == NATIVE_OPTIONAL_MODE
     optional = native_optional or plan["mode"] == _OPTIONAL_FIXTURE_MODE
     start = windows[0].sessions[0]
     schedule = (PolicyActivation(start, P0),)
@@ -795,6 +881,8 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
     history = []
     receipts = []
     prior_schedule = schedule
+    prior_committed = None
+    carries = []
     for index, window in enumerate(windows):
         end = window.sessions[-1]
         intermediate = index + 1 < len(windows)
@@ -816,7 +904,7 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         measured, baseline = _window_metrics(results, window), _window_metrics(control, window)
         feedback = entry_alternative = None
         active = schedule[-1]
-        if actions and optional:
+        if optional and (index > 0 if recovery else bool(actions)):
             alternate_schedule = (
                 *schedule[:-1], PolicyActivation(active.session, active.policy, allow_entries=not active.allow_entries),
             )
@@ -830,7 +918,8 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                 raise m1.CampaignBlocked("incomplete matched entry alternative")
             _check_carry(previous, alternate, windows[index - 1].sessions[-1], window.sessions[0])
             entry_alternative = _window_metrics(alternate, window)
-        if actions:
+        settled_commitment = prior_committed if recovery else actions[-1] if actions else None
+        if settled_commitment is not None:
             prior = prior_schedule[-1]
             if active.policy == prior.policy and active.allow_entries == prior.allow_entries:
                 # An unchanged action has no distinct counterfactual. Keep the
@@ -843,7 +932,7 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                     entry_alternative if entry_alternative is not None and active.policy == prior.policy else
                     _window_metrics(_evaluate(data, prior_schedule, start, end, intermediate), window)
                 )
-                prediction = actions[-1]["choice"]["prediction"]
+                prediction = settled_commitment["choice"]["prediction"]
                 feedback = m1._hypothesis_outcome(
                     {"response": {"prediction": prediction}}, research_utility(incumbent_metrics, measured),
                 )
@@ -851,6 +940,10 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             "evidence_id": f"window:{index}:settled", "start": window.sessions[0], "end": end,
             "portfolio": measured, "fixed_p0": baseline, "previous_prediction_outcome": feedback,
         }
+        if recovery and index:
+            settled["previous_boundary_disposition"] = (
+                "MODEL_COMMITMENT" if settled_commitment is not None else _NO_VALID_COMMITMENT
+            )
         if entry_alternative is not None:
             settled["matched_entry_feedback"] = _entry_feedback(active, measured, entry_alternative)
         receipt = {
@@ -858,8 +951,8 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             "account_sha256": m1.content_hash(results), "p0_sha256": m1.content_hash(control),
         }
         tape.record("continuous_settled", receipt)
-        if actions:
-            committed = actions[-1]
+        if settled_commitment is not None:
+            committed = settled_commitment
             history.append({
                 "evidence_id": committed["evidence_id"], "as_of": committed["as_of"],
                 "action": committed["choice"]["action"], "policy": committed["policy"],
@@ -885,9 +978,17 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                 probe_phase,
                 index, settled, history, incumbent, probes, slot,
                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
+                recover_commitments=recovery,
             )
+            used = slot
             call_id = f"window:{index}:decision:{slot}" if optional else evidence_id
-            raw = _output(tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch))
+            result = tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch)
+            raw = _output(result)
+            if recovery and (not isinstance(raw, dict) or raw.get("context_sha256") != request["context_sha256"]):
+                tape.record("continuous_blocked_choice", {
+                    "window": index, "reason": "response does not match the exact decision context",
+                })
+                raise m1.CampaignBlocked("invalid continuous choice; further revelation is blocked")
             if optional:
                 if native_optional:
                     raw = _native_optional_action(raw)
@@ -941,20 +1042,47 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             request = _request(
                 "continuous_commit", index, settled, history, incumbent, probes,
                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
+                recover_commitments=recovery,
             )
-            raw = _output(tape.dispatch(f"window:{index}:choice", request, agent, worker, plan["max_dispatches"], scratch))
-        try:
-            action, chosen = _choice(raw, request, probes)
-        except m1.InvalidWorkerOutput as exc:
-            tape.record("continuous_blocked_choice", {"window": index, "reason": str(exc)})
-            raise m1.CampaignBlocked("invalid continuous choice; further revelation is blocked") from exc
+            used = _MAX_PROBE_ATTEMPTS + 1
+            call_id = f"window:{index}:choice"
+            result = tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch)
+            raw = _output(result)
+        activation = windows[index + 1].sessions[0]
+        if recovery:
+            action, chosen, call_id, raw, disposition = _choose_with_recovery(
+                tape, plan, index, used, call_id, request, result, raw, probes, agent, worker, scratch,
+            )
+            if action is None:
+                carry = {
+                    "window": index, "as_of": end, "activation": activation,
+                    "disposition": _NO_VALID_COMMITMENT, "reason": disposition,
+                    "last_rejected_call_id": call_id, "policy": incumbent.settings(),
+                    "entries_enabled": active.allow_entries,
+                    "after_settlement_sha256": m1.content_hash(receipt),
+                }
+                tape.record("continuous_carried_forward", carry)
+                carries.append(carry)
+                prior_committed = None
+                prior_schedule = schedule
+                schedule += (PolicyActivation(activation, incumbent, allow_entries=active.allow_entries),)
+                continue
+        else:
+            try:
+                action, chosen = _choice(raw, request, probes)
+            except m1.InvalidWorkerOutput as exc:
+                tape.record("continuous_blocked_choice", {"window": index, "reason": str(exc)})
+                raise m1.CampaignBlocked("invalid continuous choice; further revelation is blocked") from exc
         record = {
             "evidence_id": f"window:{index}:committed", "as_of": end,
-            "activation": windows[index + 1].sessions[0], "choice": raw, "policy": chosen.settings(),
+            "activation": activation, "choice": raw, "policy": chosen.settings(),
             "after_settlement_sha256": m1.content_hash(receipt),
         }
+        if recovery:
+            record.update(call_id=call_id, disposition=disposition)
         tape.record("continuous_committed", record)
         actions.append(record)
+        prior_committed = record
         prior_schedule = schedule
         schedule += (PolicyActivation(record["activation"], chosen, allow_entries=action != "ABSTAIN"),)
 
@@ -973,7 +1101,19 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             "settled_dispatches": tape.dispatches, "provider_cost_usd": str(tape.cost),
             "input_plus_output_tokens": tape.tokens,
         }
+    if recovery:
+        terminal.update(
+            carry_forwards_sha256=m1.content_hash(carries),
+            decision_coverage={
+                "first_pass": sum(row["disposition"] == "first_pass" for row in actions),
+                "corrected": sum(row["disposition"] == "corrected" for row in actions),
+                "no_valid_commitment": len(carries),
+            },
+        )
     tape.record("continuous_completed", terminal)
     if tape.next_kind() is not None:
         raise m1.CampaignBlocked("extra event after the verified campaign")
-    return {**terminal, "settlements": receipts, "commitments": actions, "account": results, "fixed_p0": control}
+    return {
+        **terminal, "settlements": receipts, "commitments": actions, "account": results, "fixed_p0": control,
+        **({"carry_forwards": carries} if recovery else {}),
+    }

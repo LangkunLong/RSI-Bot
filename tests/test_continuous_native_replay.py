@@ -1291,3 +1291,328 @@ def test_optional_phase_cannot_fall_through_to_legacy_transport(monkeypatch, tmp
         runtime={"approval": native.APPROVAL, "reasoning_effort": "medium"}, worker_dir=tmp_path,
     )
     assert result["stage"] == "pre_post" and result["error_type"] == "ValueError"
+
+
+_RECOVERY_FLAGS = ("--optional-probes", "--recover-commitments")
+
+
+def _recovery_cli(custody_fixture, tmp_path, monkeypatch, capsysbinary, *, custody=None, name="journal"):
+    if custody is None:
+        custody, _ = custody_fixture[3]("prepared")
+    output = tmp_path / name
+    args = ("--custody", custody, "--researcher", custody_fixture[1], "--output", output)
+    plan = _cli(monkeypatch, capsysbinary, "plan", *args, *_RECOVERY_FLAGS)
+    run = ("run", *args, "--scratch", custody_fixture[2], "--approved-plan-sha256")
+    return output, plan, args, run
+
+
+@pytest.mark.parametrize("case", ["corrected", "paused", "enabled", "exhausted", "unchanged", "cap"])
+def test_recovery_native_cli_preserves_choices_and_account(
+    custody_fixture, price_volume_market_factory, tmp_path, monkeypatch, capsysbinary, case,
+):
+    _set_active_optional_fixture(custody_fixture, price_volume_market_factory, monkeypatch)
+    output, plan, args, run = _recovery_cli(custody_fixture, tmp_path, monkeypatch, capsysbinary)
+    v2 = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
+    assert plan["mode"] == "native_optional_development_replay/v3"
+    assert v2["mode"] == "native_optional_development_replay/v2"
+    assert plan["plan_sha256"] != v2["plan_sha256"]
+    assert plan["commitment_recovery"] == {
+        "max_calls_per_decision": 3, "max_corrections_per_decision": 1,
+        "invalid_commitment_fallback": "carry_forward",
+    }
+    assert "commitment_recovery" not in v2
+    for field in ("max_dispatches", "max_provider_cost_usd", "final_call_reservation", "max_probe_attempts_per_decision"):
+        assert plan[field] == v2[field]
+    with pytest.raises(ValueError, match="requires the optional-probe mode"):
+        _cli(monkeypatch, capsysbinary, "plan", *args, "--recover-commitments")
+    for digest, flags in ((v2["plan_sha256"], _RECOVERY_FLAGS), (plan["plan_sha256"], ("--optional-probes",))):
+        with pytest.raises(m1.CampaignBlocked, match="exact separately approved"):
+            _cli(monkeypatch, capsysbinary, *run, digest, *flags)
+    assert not output.exists()
+
+    seen = []
+    revealed = []
+    originals = {}
+    failure_turn = 0 if case == "enabled" else 1
+
+    def reveal(path):
+        revealed.append(path.name)
+        return load_existing_data(path)
+
+    def respond(packet):
+        seen.append(packet)
+        turn = packet["turn"]
+        assert revealed[-1] == packet["settled_account"]["end"] == native.QUARTERS[turn][1]
+        correction = packet.get("correction")
+        if correction:
+            old = originals[turn]
+            assert correction["original_context_sha256"] == old["context_sha256"]
+            assert correction["original_call_id"] == f"window:{turn}:decision:{2 if case == 'cap' else 1}"
+            assert "positive threshold" in correction["validation_reason"]
+            assert packet["context_sha256"] != old["context_sha256"]
+            assert packet["remaining_probe_attempts"] == 0
+            assert all(packet[key] == old[key] for key in (
+                "evidence_ids", "incumbent_policy_hash", "incumbent_entries_enabled", "settled_account",
+                "prior_decisions", "probes", "sequential_feedback", "measured_policies",
+            ))
+            assert m1.CampaignJournal(output).read("continuous_rejected_commitment")
+        if case == "cap":
+            if correction:
+                return _optional_response(packet, "KEEP")
+            if packet["probe_slot"] == 1:
+                return _optional_response(packet, "PROBE")
+            originals[turn] = packet
+            raw = _optional_response(packet, "ABSTAIN")
+            raw["prediction"]["minimum_effect"] = 0
+            return raw
+        if case == "exhausted" and turn == failure_turn and packet["probe_slot"] is not None:
+            return _optional_response(packet, "PROBE")
+        if case != "unchanged" and turn == failure_turn:
+            if not correction:
+                originals[turn] = packet
+            response = _optional_response(packet, "ABSTAIN" if case == "enabled" else "KEEP")
+            if case != "corrected" or not correction:
+                response["prediction"]["minimum_effect"] = 0
+            return response
+        if case in ("paused", "enabled", "exhausted") and turn == failure_turn + 1:
+            assert packet["settled_account"]["previous_boundary_disposition"] == "NO_VALID_COMMITMENT"
+            assert packet["settled_account"]["previous_prediction_outcome"] is None
+            assert packet["settled_account"]["matched_entry_feedback"]["factual_entries_enabled"] == (case == "enabled")
+            assert packet["incumbent_entries_enabled"] == (case == "enabled")
+            assert packet["sequential_feedback"] is None
+            assert m1.CampaignJournal(output).read("continuous_carried_forward")
+        return _optional_response(packet, "ABSTAIN" if case not in ("enabled", "unchanged") and turn == 0 else "KEEP")
+
+    monkeypatch.setattr(native, "load_existing_data", reveal)
+    calls = _optional_transport(monkeypatch, output, respond)
+    result = _cli(monkeypatch, capsysbinary, *run, plan["plan_sha256"], *_RECOVERY_FLAGS)
+    expected_calls = {"corrected": 8, "paused": 8, "enabled": 8, "exhausted": 9, "unchanged": 7, "cap": 21}[case]
+    assert revealed == [q[1] for q in native.QUARTERS]
+    assert calls == ["GET", "POST"] * expected_calls
+    journal = m1.CampaignJournal(output)
+    intents = [row["payload"] for row in journal.read("dispatch_intent")]
+    assert len(intents) == len(journal.read("continuous_worker_receipt")) == expected_calls
+    assert all(
+        len(m1.canonical_json_bytes({"agent": row["agent"], "request": row["request"]})) <= m1.MAX_REQUEST_BYTES
+        for row in intents
+    )
+    correction_calls = [row["call_id"] for row in intents if row["call_id"].endswith(":correction")]
+    assert correction_calls == (
+        [f"window:{turn}:correction" for turn in range(7)] if case == "cap" else
+        [f"window:{failure_turn}:correction"] if case in ("corrected", "paused", "enabled") else []
+    )
+    missing = case in ("paused", "enabled", "exhausted")
+    corrected = 7 if case == "cap" else int(case == "corrected")
+    assert result["decision_coverage"] == {
+        "first_pass": 7 - int(missing) - corrected, "corrected": corrected,
+        "no_valid_commitment": int(missing),
+    }
+    assert len(result["settlements"]) == 8 and len(result["commitments"]) == 7 - int(missing)
+    assert result["metering"]["settled_dispatches"] == expected_calls
+    assert len(journal.read("continuous_rejected_commitment")) == (
+        7 if case == "cap" else 2 if case in ("paused", "enabled") else int(case != "unchanged")
+    )
+    assert len(result["carry_forwards"]) == int(missing)
+    if missing:
+        carry = result["carry_forwards"][0]
+        assert carry["entries_enabled"] == (case == "enabled")
+        assert carry["window"] == failure_turn
+        assert carry["reason"] == ("no_correction_slot" if case == "exhausted" else "correction_rejected")
+        assert set(carry).isdisjoint({"choice", "prediction"})
+        assert carry["after_settlement_sha256"] == m1.content_hash(result["settlements"][failure_turn])
+        assert all(row["as_of"] != carry["as_of"] for row in result["commitments"])
+    if case in ("enabled", "unchanged"):
+        for scenario in ("base", "stress"):
+            assert result["account"][scenario]["fills"] == result["fixed_p0"][scenario]["fills"]
+            assert result["account"][scenario]["daily_equity"] == result["fixed_p0"][scenario]["daily_equity"]
+            assert result["account"][scenario]["continuity"] == result["fixed_p0"][scenario]["continuity"]
+        assert result["account"]["base"]["fills"]  # Includes real synthetic next-open activity, not a vacuous check.
+    if case == "corrected":
+        assert result["commitments"][1]["choice"]["action"] == "KEEP"
+        assert result["commitments"][1]["disposition"] == "corrected"
+        assert result["settlements"][2]["previous_prediction_outcome"] is not None
+    with pytest.raises(m1.CampaignBlocked, match="claim does not match"):
+        _cli(monkeypatch, capsysbinary, *run, v2["plan_sha256"], "--optional-probes")
+    assert _cli(monkeypatch, capsysbinary, *run, plan["plan_sha256"], *_RECOVERY_FLAGS) == result
+    assert calls == ["GET", "POST"] * expected_calls
+
+
+@pytest.mark.parametrize("fault", ["reject", "commit", "carry", "unknown_settlement", "wrong_context", "unknown_action"])
+def test_recovery_native_cli_restart_and_hard_stops(custody_fixture, tmp_path, monkeypatch, capsysbinary, fault):
+    output, plan, _, run = _recovery_cli(custody_fixture, tmp_path, monkeypatch, capsysbinary)
+    run = (*run, plan["plan_sha256"], *_RECOVERY_FLAGS)
+    append = m1.CampaignJournal.append
+    revealed = []
+
+    def reveal(path):
+        revealed.append(path.name)
+        return load_existing_data(path)
+
+    def respond(packet):
+        if packet["turn"] != 0:
+            return _optional_response(packet, "KEEP")
+        action = "KEEP" if packet.get("correction") and fault != "carry" else "ABSTAIN"
+        raw = _optional_response(packet, action)
+        raw["prediction"]["minimum_effect"] = 0
+        if fault == "wrong_context":
+            raw["context_sha256"] = "0" * 64
+        if fault == "unknown_action":
+            raw["decision"]["action"] = "OTHER"
+        return raw
+
+    def interrupt(journal, kind, payload):
+        interrupted = {
+            "reject": "continuous_rejected_commitment", "commit": "continuous_committed",
+            "carry": "continuous_carried_forward", "unknown_settlement": "worker_settled",
+        }[fault]
+        if kind == interrupted and (fault != "unknown_settlement" or payload["call_id"] == "window:0:correction"):
+            raise KeyboardInterrupt(f"lost process at {kind}")
+        return append(journal, kind, payload)
+
+    monkeypatch.setattr(native, "load_existing_data", reveal)
+    calls = _optional_transport(monkeypatch, output, respond)
+    if fault in ("wrong_context", "unknown_action"):
+        for _ in range(2):
+            with pytest.raises(m1.CampaignBlocked, match="further revelation is blocked"):
+                _cli(monkeypatch, capsysbinary, *run)
+        assert calls == ["GET", "POST"]
+        assert revealed == [native.QUARTERS[0][1]] * 2
+        journal = m1.CampaignJournal(output)
+        assert not journal.read("continuous_rejected_commitment")
+        assert not journal.read("continuous_carried_forward")
+        return
+    with monkeypatch.context() as patch:
+        patch.setattr(m1.CampaignJournal, "append", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="lost process"):
+            _cli(monkeypatch, capsysbinary, *run)
+    assert calls == ["GET", "POST"] * (1 if fault == "reject" else 2)
+    assert revealed == [native.QUARTERS[0][1]]
+    if fault == "unknown_settlement":
+        with pytest.raises(m1.UncertainDispatch, match="never redispatch"):
+            _cli(monkeypatch, capsysbinary, *run)
+        assert calls == ["GET", "POST"] * 2
+        assert revealed == [native.QUARTERS[0][1]] * 2
+        journal = m1.CampaignJournal(output)
+        assert not journal.read("continuous_carried_forward")
+        assert not journal.read("continuous_committed")
+        return
+    result = _cli(monkeypatch, capsysbinary, *run)
+    assert result["status"] == "complete" and calls == ["GET", "POST"] * 8
+    assert result["decision_coverage"]["no_valid_commitment"] == int(fault == "carry")
+    journal = m1.CampaignJournal(output)
+    assert [
+        row["payload"]["call_id"] for row in journal.read("dispatch_intent")
+    ].count("window:0:correction") == 1
+    assert _cli(monkeypatch, capsysbinary, *run) == result
+    assert calls == ["GET", "POST"] * 8
+
+
+def test_recovery_native_cli_correction_context_is_future_invariant(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary,
+):
+    corpus, artifact, _, prepare = custody_fixture
+    researcher = ResearcherArtifact.from_agent({**m1.BASELINE_AGENT, "research_notes": "x" * 5500})
+    artifact.write_bytes(researcher.contents)
+    monkeypatch.setattr(native, "RESEARCHER", researcher.sha256)
+    packets = []
+    results = []
+
+    def respond(packet):
+        packets[-1].append(packet)
+        turn, slot = packet["turn"], packet["probe_slot"]
+        action = "KEEP"
+        if turn == 2:
+            if slot == 1:
+                action = "PROBE"
+            elif slot == 2:
+                action = "ABSTAIN"
+        raw = _optional_response(packet, action)
+        raw["prediction"]["rationale"] += " 例" * 1000
+        if turn == 2 and slot == 2:
+            raw["prediction"]["minimum_effect"] = 0
+        return raw
+
+    for arm in ("before", "after"):
+        if arm == "after":
+            database = corpus / "pit_bundle.sqlite3"
+            with sqlite3.connect(database) as connection:
+                connection.execute("UPDATE price SET volume=volume+123 WHERE ticker='AAA' AND trade_date=?",
+                                   (native.QUARTERS[-1][1],))
+            manifest = corpus / "bundle_manifest.json"
+            manifest.write_bytes(m1.canonical_json_bytes({
+                **json.loads(manifest.read_text()), "bundle_sha256": m1.file_hash(database),
+            }))
+            monkeypatch.setattr(native, "CORPUS", native._hash_inputs(corpus))
+        custody, _ = prepare(arm, f"{arm}-journal")
+        output, plan, _, run = _recovery_cli(
+            custody_fixture, tmp_path, monkeypatch, capsysbinary, custody=custody, name=f"{arm}-journal",
+        )
+        packets.append([])
+        calls = _optional_transport(monkeypatch, output, respond)
+        results.append(_cli(monkeypatch, capsysbinary, *run, plan["plan_sha256"], *_RECOVERY_FLAGS))
+        assert calls == ["GET", "POST"] * 9
+        assert results[-1]["decision_coverage"] == {"first_pass": 6, "corrected": 1, "no_valid_commitment": 0}
+        assert all(
+            len(m1.canonical_json_bytes({"agent": row["payload"]["agent"], "request": row["payload"]["request"]}))
+            <= m1.MAX_REQUEST_BYTES
+            for row in m1.CampaignJournal(output).read("dispatch_intent")
+        )
+    assert packets[0] == packets[1]
+    assert results[0]["settlements"][-1]["input_prefix_sha256"] != results[1]["settlements"][-1]["input_prefix_sha256"]
+    correction, = [packet for packet in packets[0] if packet.get("correction")]
+    original, = [packet for packet in packets[0] if packet["context_sha256"] == correction["correction"]["original_context_sha256"]]
+    assert correction["evidence_ids"] == original["evidence_ids"]
+    assert correction["settled_account"] == original["settled_account"]
+    assert correction["prior_decisions"] == original["prior_decisions"]
+    assert correction["probes"] == original["probes"]
+    assert original.get("omitted_older_decisions") or any(
+        row.get("rationale_truncated") for row in (*original["prior_decisions"], *original["probes"])
+    )
+
+
+@pytest.mark.parametrize(("fault", "dispatches"), [
+    ("forced_missing_action", 3), ("correction_unknown_action", 2), ("stale_probe", 1),
+])
+def test_recovery_native_cli_blocks_unrecognized_commitments_and_stale_probes(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary, fault, dispatches,
+):
+    output, plan, _, run = _recovery_cli(custody_fixture, tmp_path, monkeypatch, capsysbinary)
+    run = (*run, plan["plan_sha256"], *_RECOVERY_FLAGS)
+    revealed = []
+
+    def reveal(path):
+        revealed.append(path.name)
+        return load_existing_data(path)
+
+    def respond(packet):
+        if packet["turn"] != 0:
+            return _optional_response(packet, "KEEP")
+        if fault == "forced_missing_action":
+            if packet["probe_slot"] is not None:
+                return _optional_response(packet, "PROBE")
+            raw = _optional_response(packet, "KEEP")
+            del raw["action"]
+        elif fault == "correction_unknown_action":
+            if packet.get("correction"):
+                return {**_optional_response(packet, "KEEP"), "action": "OTHER"}
+            raw = _optional_response(packet, "ABSTAIN")
+            raw["prediction"]["minimum_effect"] = 0
+        elif packet["probe_slot"] == 1:
+            raw = _optional_response(packet, "PROBE")
+            raw["context_sha256"] = "0" * 64
+        else:
+            raw = _optional_response(packet, "KEEP")
+        return raw
+
+    monkeypatch.setattr(native, "load_existing_data", reveal)
+    calls = _optional_transport(monkeypatch, output, respond)
+    for attempts in (1, 2):
+        with pytest.raises(m1.CampaignBlocked, match="further revelation is blocked"):
+            _cli(monkeypatch, capsysbinary, *run)
+        assert calls == ["GET", "POST"] * dispatches
+        assert revealed == [native.QUARTERS[0][1]] * attempts
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("continuous_worker_receipt")) == dispatches
+    assert len(journal.read("continuous_blocked_choice")) == 1
+    assert not journal.read("continuous_carried_forward")
+    assert not journal.read("continuous_committed")
