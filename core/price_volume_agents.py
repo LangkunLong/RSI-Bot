@@ -399,6 +399,7 @@ def validate_agent_revision(
 
 
 CONTINUOUS_CONTRACT = "price-volume-continuous/v1"
+CONTINUOUS_NATIVE_OPTIONAL_PHASE = "continuous_native_optional"
 CONTINUOUS_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -413,9 +414,48 @@ CONTINUOUS_DECISION_SCHEMA: dict[str, Any] = {
 }
 
 
+# A strict root object is required by structured output. Only the branch
+# fields vary, using the same nested anyOf form as the strategy edit schema.
+CONTINUOUS_OPTIONAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["context_sha256", "evidence_ids", "prediction", "decision"],
+    "properties": {
+        **{
+            key: PROPOSAL_SCHEMA["properties"][key]
+            for key in ("context_sha256", "evidence_ids", "prediction")
+        },
+        "decision": {"anyOf": [
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["action", "parent_policy_hash", "changes", "decision_impact"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["PROBE"]},
+                    "parent_policy_hash": PROPOSAL_SCHEMA["properties"]["parent_policy_hash"],
+                    "changes": PROPOSAL_SCHEMA["properties"]["changes"],
+                    "decision_impact": {"type": "string"},
+                },
+            },
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["action", "policy_hash"],
+                "properties": {
+                    key: CONTINUOUS_DECISION_SCHEMA["properties"][key] for key in ("action", "policy_hash")
+                },
+            },
+        ]},
+    },
+}
+
+
 def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
-    if request.get("experiment_contract") == CONTINUOUS_CONTRACT and request.get("phase") == "continuous_commit":
-        return CONTINUOUS_DECISION_SCHEMA
+    if request.get("experiment_contract") == CONTINUOUS_CONTRACT:
+        if request.get("phase") == "continuous_commit":
+            return CONTINUOUS_DECISION_SCHEMA
+        if request.get("phase") == CONTINUOUS_NATIVE_OPTIONAL_PHASE:
+            return CONTINUOUS_OPTIONAL_SCHEMA
     if request.get("phase") == "self_revision":
         return REVISION_SCHEMA
     if request.get("experiment_contract") == ENTRY_CONTRACT:

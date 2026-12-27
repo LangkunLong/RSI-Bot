@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
+import math
 import os
 import re
 import time
@@ -166,7 +167,7 @@ def _openrouter_route(
 
 
 def _openrouter_schema(request: dict[str, Any]) -> dict[str, Any]:
-    from core.price_volume_agents import _worker_schema_for_request
+    from core.price_volume_agents import CONTINUOUS_NATIVE_OPTIONAL_PHASE, _worker_schema_for_request
 
     schema = deepcopy(_worker_schema_for_request(request))
     fields = schema["properties"]
@@ -176,6 +177,10 @@ def _openrouter_schema(request: dict[str, Any]) -> dict[str, Any]:
             values = [request[key]]
         if key in fields and values:
             fields[key]["enum"] = values
+    if request.get("phase") == CONTINUOUS_NATIVE_OPTIONAL_PHASE and "decision" in fields:
+        fields["decision"]["anyOf"][0]["properties"]["parent_policy_hash"]["enum"] = (
+            request["allowed_parent_policy_hashes"]
+        )
     if request.get("evidence_ids"):
         fields["evidence_ids"]["items"]["enum"] = request["evidence_ids"]
     if "prediction" in fields:
@@ -294,11 +299,36 @@ def prepare_native_openrouter(
                     ) from None
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON object member")
+    return obj
+
+
+def _strict_optional_json(content: str) -> Any:
+    def finite_number(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
+    return json.loads(
+        content, object_pairs_hook=_unique_json_object, parse_float=finite_number, parse_constant=finite_number,
+    )
+
+
 def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     """Make one tool-free request on an exact OpenRouter route with no paid fallback."""
     import httpx
 
-    from core.price_volume_agents import MAX_RESPONSE_BYTES, canonical_json_bytes, content_hash
+    from core.price_volume_agents import (
+        CONTINUOUS_CONTRACT,
+        CONTINUOUS_NATIVE_OPTIONAL_PHASE,
+        MAX_RESPONSE_BYTES,
+        canonical_json_bytes,
+        content_hash,
+    )
 
     approval = runtime["approval"]
     seconds = approval["seconds_per_call"]
@@ -307,11 +337,19 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     # altered phase in the outbound envelope. A native runtime cannot fall
     # through to the legacy catalog/POST path merely by changing its phase.
     phase = request.get("phase") if isinstance(request, dict) else None
-    native_phase = isinstance(phase, str) and phase in {"continuous_probe", "continuous_commit"}
+    native_phase = isinstance(phase, str) and phase in {
+        "continuous_probe", "continuous_commit", CONTINUOUS_NATIVE_OPTIONAL_PHASE,
+    }
     native_context = any(key in runtime for key in (
         "native_transport", "native_call_id", "native_source", "native_plan_sha256",
     ))
-    native = native_context or native_phase
+    # Optional fixture requests must never fall through to the legacy paid route.
+    native = native_context or native_phase or phase == "continuous_optional"
+    # The controller sets this marker on forced optional commitments, not fixed-mode commits.
+    remaining_probes = request.get("remaining_probe_attempts") if phase == "continuous_commit" else None
+    optional_decision = phase == CONTINUOUS_NATIVE_OPTIONAL_PHASE or (
+        type(remaining_probes) is int and remaining_probes == 0
+    )
 
     prepared = runtime.get("native_transport") if native else None
     stage, method = "pre_post", "none"
@@ -421,8 +459,15 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
             return {**result, "status": "response_too_large"}
         result["response_text"] = content
         try:
-            result.update(status="complete", response=json.loads(content))
-        except ValueError:
+            # Validate optional responses before handing them to the journal's serializer.
+            decoded = _strict_optional_json(content) if optional_decision else json.loads(content)
+            if optional_decision:
+                canonical_json_bytes(decoded)
+            result.update(status="complete", response=decoded)
+        except (ValueError, TypeError, RecursionError) as exc:
+            # Keep the fixed-route behavior, including its existing ValueError handling.
+            if not optional_decision and not isinstance(exc, ValueError):
+                raise
             result["status"] = "malformed_response"
         return result
 
@@ -450,6 +495,7 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
         if native:
             if (
                 not native_context or not native_phase
+                or (phase == CONTINUOUS_NATIVE_OPTIONAL_PHASE and request.get("experiment_contract") != CONTINUOUS_CONTRACT)
                 or not isinstance(prepared, _NativeOpenRouter) or prepared.consumed
                 or prepared.approval_sha256 != content_hash(approval)
                 or prepared.dispatch_sha256 != _native_dispatch_digest(

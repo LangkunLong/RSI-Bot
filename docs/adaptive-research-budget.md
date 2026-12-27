@@ -27,8 +27,8 @@ another test if uncertainty remains, including after a successful first probe.
 
 - The separately hashed `plan_optional_replay` / `run_optional_replay` mode
   uses scripted workers with zero provider cost. It cannot use the paid route.
-  The fixed two-probe replay, its approval flow, and its historical artifacts
-  are unchanged.
+  The fixed two-probe replay is still the native runner's default; its
+  behavior and historical artifacts are unchanged.
 - At each decision, commit immediately or request a retrospective probe of
   one change from a measured parent. Before testing, state what the result
   could change. See each verified result before deciding again. Invalid and
@@ -46,12 +46,30 @@ another test if uncertainty remains, including after a successful first probe.
   restart without repeating calls, and check that later data cannot alter
   earlier requests. This verifies the controller, not model judgment or returns.
 
+## Native historical replay (opt-in)
+
+Use `--optional-probes` on both `python -m scripts.continuous_research_replay plan`
+and its `run` command. `plan` is offline. Prepare fresh verified prefix
+custody from the registered four-file development bundle on the exact
+committed source, and use the same frozen researcher artifact. Do not edit or
+reuse a registry made for another revision. Give each arm its own literal
+journal path and a separately approved plan digest. The native optional plan
+reserves the same maximum 21 dispatches (up to 2 probes plus 1 commitment
+across 7 decisions) and $8.0941056 worst-case budget as fixed-two. That ceiling
+is a software limit, **not** approval to spend. Provider preflight, receipts,
+and fail-closed handling of uncertain attempts are the same as fixed-two.
+The new option is verified with synthetic inputs and mock HTTP only; live
+acceptance of the new structured response is not yet verified.
+
 If a later evaluation is separately approved, compare optional stopping with
 the original fixed-two arm under the same maximum calls, costs, information
 and strategy rules. Predefine how to compare decisions, outcomes and research
 effort; report attempts, measured calls and cost. If possible record a
 provisional choice before the next test to distinguish confirming evidence
-from a decision change. Fewer calls alone are not success. No new model calls,
+from a decision change. This integration does not record a provisional choice, so it
+cannot isolate whether an individual probe changed the final decision.
+The prompt also differs, so this compares the two complete protocols, not
+stopping in isolation. Fewer calls alone are not success. No new model calls,
 unseen-data tests, forward deployment or collector changes are authorized here.
 
 [metareasoning]: https://doi.org/10.1016/0004-3702(91)90015-C

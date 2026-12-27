@@ -147,7 +147,7 @@ def prepare(corpus: Path, custody: Path) -> dict[str, Any]:
     return registry
 
 
-def _locked_inputs(custody: Path, artifact: Path, output: Path):
+def _locked_inputs(custody: Path, artifact: Path, output: Path, *, optional_probes: bool = False):
     source = _source()
     if custody != custody.resolve() or artifact != artifact.resolve():
         raise ValueError("use literal custody and researcher artifact paths, not aliases")
@@ -191,23 +191,31 @@ def _locked_inputs(custody: Path, artifact: Path, output: Path):
         transport_policy=dict(price_volume_model.NATIVE_TRANSPORT_POLICY),
         transport_versions={name: version(name) for name in ("httpx", "httpcore", "anyio", "h11", "certifi")},
     )
+    if optional_probes:
+        plan["mode"] = continuous.NATIVE_OPTIONAL_MODE
+        plan["max_probe_attempts_per_decision"] = plan.pop("probes_per_decision")
     plan["plan_sha256"] = m1.content_hash(plan)
     return plan, warmup, windows, researcher
 
 
-def plan_replay(custody: Path, artifact: Path, *, output: Path) -> dict[str, Any]:
+def plan_replay(custody: Path, artifact: Path, *, output: Path, optional_probes: bool = False) -> dict[str, Any]:
     """Offline: compute the approval candidate without parsing later price rows."""
-    return _locked_inputs(custody.absolute(), artifact.absolute(), output.absolute())[0]
+    return _locked_inputs(
+        custody.absolute(), artifact.absolute(), output.absolute(), optional_probes=optional_probes,
+    )[0]
 
 
-def run_replay(output: Path, *, custody: Path, artifact: Path, scratch: Path, approved_plan_sha256: str):
+def run_replay(
+    output: Path, *, custody: Path, artifact: Path, scratch: Path, approved_plan_sha256: str,
+    optional_probes: bool = False,
+):
     """Run only an exact separately approved native plan. Never inject a worker or reveal callback."""
     output, custody, artifact, scratch = (p.absolute() for p in (output, custody, artifact, scratch))
     if any(p != p.resolve() for p in (output, custody, artifact, scratch)):
         raise ValueError("use literal native paths, not aliases")
     claim = continuous.paid_execution(output)["claim"]
     _disjoint(CHECKOUT, output, custody, artifact, scratch, Path(claim))
-    plan, warmup, windows, researcher = _locked_inputs(custody, artifact, output)
+    plan, warmup, windows, researcher = _locked_inputs(custody, artifact, output, optional_probes=optional_probes)
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("native replay requires the exact separately approved canonical plan digest")
     registered = {row["cutoff"]: row["files"] for row in plan["custody"]["prefixes"]}
@@ -271,6 +279,7 @@ def main():
             task.add_argument("--corpus", type=Path, required=True)
         else:
             task.add_argument("--researcher", type=Path, required=True)
+            task.add_argument("--optional-probes", action="store_true", help="use the separately approved optional mode")
             task.add_argument("--output", type=Path, required=True, help="same literal journal directory in plan and run")
         if command == "run":
             task.add_argument("--scratch", type=Path, required=True)
@@ -279,11 +288,11 @@ def main():
     if args.operation == "prepare":
         result = prepare(args.corpus, args.custody)
     elif args.operation == "plan":
-        result = plan_replay(args.custody, args.researcher, output=args.output)
+        result = plan_replay(args.custody, args.researcher, output=args.output, optional_probes=args.optional_probes)
     else:
         result = run_replay(
             args.output, custody=args.custody, artifact=args.researcher, scratch=args.scratch,
-            approved_plan_sha256=args.approved_plan_sha256,
+            approved_plan_sha256=args.approved_plan_sha256, optional_probes=args.optional_probes,
         )
     sys.stdout.buffer.write(m1.canonical_json_bytes(result))
 

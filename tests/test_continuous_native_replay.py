@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
 
 import httpx
@@ -849,3 +850,427 @@ def test_tight_budget_stops_before_call_22_or_approval_of_20_only():
         price_volume_model.budget_reservation(native.APPROVAL, 21)
     with pytest.raises(m1.CampaignBlocked, match="cannot reserve"):
         price_volume_model.budget_reservation({**native.APPROVAL, "total_worker_seconds": 1800}, 20)
+
+
+def _cli(monkeypatch, capsysbinary, *args):
+    monkeypatch.setattr(sys, "argv", ["continuous_research_replay", *map(str, args)])
+    native.main()
+    return json.loads(capsysbinary.readouterr().out)
+
+
+def _optional_cli_args(custody, fixture, tmp_path):
+    return ("--custody", custody, "--researcher", fixture[1], "--output", tmp_path / "journal")
+
+
+def _optional_transport(monkeypatch, output, respond):
+    calls = []
+
+    def handle(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json=_catalog(native.APPROVAL))
+        assert request.method == "POST" and calls[-2:] == ["GET", "POST"]
+        assert request.headers["authorization"] == "Bearer fixture-not-a-credential"
+        assert len(m1.CampaignJournal(output).read("dispatch_intent")) == calls.count("POST")
+        assert len(output.with_name(f".{output.name}.rsi-204-claim").joinpath("once.jsonl")
+                   .read_bytes().splitlines()) == calls.count("POST") + 1
+        payload = json.loads(request.content)
+        assert payload["model"] == native.APPROVAL["model"]
+        assert payload["provider"] == {
+            "only": [native.APPROVAL["endpoint"]], "allow_fallbacks": False,
+            "require_parameters": True, "max_price": {"prompt": 0.35, "completion": 9, "request": 0},
+        }
+        packet = json.loads(payload["messages"][1]["content"])["request"]
+        envelope = payload["response_format"]["json_schema"]
+        assert envelope["strict"] is True
+        schema = envelope["schema"]
+        assert schema["type"] == "object" and schema["additionalProperties"] is False
+        fields = schema["properties"]
+        assert fields["context_sha256"]["enum"] == [packet["context_sha256"]]
+        assert fields["evidence_ids"]["items"]["enum"] == packet["evidence_ids"]
+        assert fields["prediction"]["properties"]["prior_verdict"]["enum"] == [
+            packet["sequential_feedback"]["hypothesis_outcome"]["verdict"] if packet["sequential_feedback"] else None
+        ]
+        if packet["phase"] == m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE:
+            assert set(schema["required"]) == {"context_sha256", "evidence_ids", "prediction", "decision"}
+            probe, commit = fields["decision"]["anyOf"]
+            assert probe["additionalProperties"] is commit["additionalProperties"] is False
+            assert set(probe["required"]) == {"action", "parent_policy_hash", "changes", "decision_impact"}
+            assert probe["properties"]["parent_policy_hash"]["enum"] == packet["allowed_parent_policy_hashes"]
+            assert probe["properties"]["action"]["enum"] == ["PROBE"]
+            assert set(commit["required"]) == {"action", "policy_hash"}
+            assert commit["properties"]["action"]["enum"] == ["KEEP", "ADOPT", "ABSTAIN"]
+        else:
+            assert packet["phase"] == "continuous_commit" and packet["remaining_probe_attempts"] == 0
+            assert set(schema["required"]) == set(m1.CONTINUOUS_DECISION_SCHEMA["required"])
+            assert fields["action"]["enum"] == ["KEEP", "ADOPT", "ABSTAIN"]
+        response = respond(packet)
+        content = response if isinstance(response, str) else json.dumps(response)
+        return httpx.Response(200, json={
+            "id": f"fixture-{calls.count('POST')}", "model": native.APPROVAL["model_snapshot"], "provider": "KT",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.001},
+            "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+        })
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: _HTTPX_CLIENT(**kw, transport=httpx.MockTransport(handle)))
+    return calls
+
+
+def _optional_response(packet, action, *, impact="If drawdown improves, consider adopting this policy."):
+    current = packet["incumbent_policy_hash"]
+    decision = {"action": action, "policy_hash": current if action == "KEEP" else None}
+    evidence = packet["evidence_ids"][:1]
+    threshold = 0.01
+    feedback = packet["sequential_feedback"]
+    if feedback and feedback["evidence_id"] not in evidence:
+        evidence.append(feedback["evidence_id"])
+    if action == "KEEP" and packet["incumbent_entries_enabled"]:
+        threshold = 0
+    if action == "PROBE":
+        decision = {
+            "action": action, "parent_policy_hash": current, "changes": {"exit_sessions": 5},
+            "decision_impact": impact,
+        }
+    if action == "ADOPT":
+        eligible = next(row for row in packet["probes"] if row.get("eligible"))
+        decision["policy_hash"] = eligible["policy_hash"]
+        if eligible["evidence_id"] not in evidence:
+            evidence.append(eligible["evidence_id"])
+    shared = {
+        "context_sha256": packet["context_sha256"], "evidence_ids": evidence,
+        "prediction": {
+            "rationale": "Check drawdown relative to the reference (方向 🌱).",
+            "metric": "max_drawdown", "direction": "decrease", "minimum_effect": threshold,
+            "prior_verdict": feedback["hypothesis_outcome"]["verdict"] if feedback else None,
+        },
+    }
+    return {**shared, "decision": decision} if packet["phase"] == m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE else {
+        **shared, **decision,
+    }
+
+
+def _set_active_optional_fixture(fixture, market_factory, monkeypatch):
+    corpus = fixture[0]
+    data = market_factory(
+        sessions=251, close_overrides={("AAA", 192): 15, ("AAA", 199): 22, ("BBB", 200): 43,
+                                       ("AAA", 201): 18, ("AAA", 206): 16.5},
+        volume_overrides={("AAA", 199): 1800, ("BBB", 200): 1800},
+    )
+    db = corpus / "pit_bundle.sqlite3"
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "UPDATE price SET open=?, high=?, low=?, close=?, volume=? WHERE ticker=? AND trade_date=?",
+            ((row.open, row.high, row.low, row.close, row.volume, row.ticker, row.date)
+             for row in data["bars"].itertuples(index=False)),
+        )
+    manifest = corpus / "bundle_manifest.json"
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "bundle_sha256": m1.file_hash(db)}))
+    sessions = data["sessions"]
+    monkeypatch.setattr(native, "CORPUS", native._hash_inputs(corpus))
+    monkeypatch.setattr(native, "QUARTERS", (
+        (sessions[200], sessions[205], 6), *((sessions[i], sessions[i + 1], 2) for i in range(206, 220, 2)),
+    ))
+
+
+@pytest.mark.parametrize(("route", "dispatches"), [("stop", 7), ("adopt", 8), ("cap", 21)])
+def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
+    custody_fixture, price_volume_market_factory, tmp_path, monkeypatch, capsysbinary, route, dispatches,
+):
+    if route == "adopt":
+        _set_active_optional_fixture(custody_fixture, price_volume_market_factory, monkeypatch)
+    custody, fixed_plan = custody_fixture[3]("prepared")
+    output = tmp_path / "journal"
+    args = _optional_cli_args(custody, custody_fixture, tmp_path)
+    packets = []
+
+    def respond(packet):
+        packets.append(packet)
+        turn, slot = packet["turn"], packet["probe_slot"]
+        assert "continuing the same incumbent next window" in packet["hypothesis_contract"]["test"]
+        if slot is not None:
+            assert packet["remaining_probe_attempts"] == 3 - slot
+            assert "measured parent on the settled window" in packet["hypothesis_contract"]["test"]
+        if route == "adopt" and turn == 0:
+            return _optional_response(packet, "PROBE" if slot == 1 else "ADOPT")
+        if route == "cap" and slot is not None:
+            return _optional_response(packet, "PROBE", impact="" if turn == 0 and slot == 1 else "Test it.")
+        return _optional_response(packet, "ABSTAIN" if route == "stop" and turn == 0 else "KEEP")
+
+    calls = _optional_transport(monkeypatch, output, respond)
+    plan = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
+    assert _cli(monkeypatch, capsysbinary, "plan", *args) == json.loads(m1.canonical_json_bytes(fixed_plan))
+    assert plan["mode"] == native.continuous.NATIVE_OPTIONAL_MODE
+    assert plan["max_dispatches"] == fixed_plan["max_dispatches"] == 21
+    assert plan["max_probe_attempts_per_decision"] == fixed_plan["probes_per_decision"] == 2
+    assert plan["max_provider_cost_usd"] == fixed_plan["max_provider_cost_usd"] == "8.0941056"
+    assert plan["final_call_reservation"] == fixed_plan["final_call_reservation"]
+    assert plan["plan_sha256"] != fixed_plan["plan_sha256"]
+    assert not calls and not output.exists()
+    run = ("run", *args, "--scratch", custody_fixture[2], "--approved-plan-sha256")
+    for digest, flags in ((fixed_plan["plan_sha256"], ("--optional-probes",)), (plan["plan_sha256"], ())):
+        with pytest.raises(m1.CampaignBlocked, match="separately approved canonical plan"):
+            _cli(monkeypatch, capsysbinary, *run, digest, *flags)
+    assert not calls and not output.exists()
+    result = _cli(monkeypatch, capsysbinary, *run, plan["plan_sha256"], "--optional-probes")
+    assert result["metering"] == {
+        "settled_dispatches": dispatches, "provider_cost_usd": f"0.{dispatches:03}",
+        "input_plus_output_tokens": 220 * dispatches,
+    }
+    assert result["route_evidence"]["dated_response_model_count"] == dispatches
+    assert calls == ["GET", "POST"] * dispatches
+    assert len(result["settlements"]) == 8 and len(result["commitments"]) == 7
+    assert all("方向 🌱" in row["choice"]["prediction"]["rationale"] for row in result["commitments"])
+    journal = m1.CampaignJournal(output)
+    for kind in ("reserved", "dispatch_intent", "worker_settled", "continuous_worker_receipt"):
+        assert len(journal.read(kind)) == dispatches
+    assert [event["payload"]["budget_reservation"] for event in journal.read("dispatch_intent")] == [
+        price_volume_model.budget_reservation(native.APPROVAL, i) for i in range(dispatches)
+    ]
+    assert all("decision" in event["payload"]["result"]["response"] for event, packet in zip(
+        journal.read("worker_settled"), packets, strict=True,
+    ) if packet["probe_slot"] is not None)
+    probes = [row["payload"] for row in journal.read("continuous_probe")]
+    if route == "stop":
+        assert not probes and result["commitments"][0]["choice"]["action"] == "ABSTAIN"
+    elif route == "adopt":
+        assert len(probes) == 1 and probes[0]["eligible"]
+        assert result["commitments"][0]["choice"]["action"] == "ADOPT"
+        assert "decision" not in result["commitments"][0]["choice"]
+    else:
+        assert [row["status"] for row in probes] == ["invalid", "measured"] + ["measured", "duplicate"] * 6
+        assert all("metrics" not in row for row in probes if row["status"] != "measured")
+        assert [row["choice"]["action"] for row in result["commitments"]] == ["KEEP"] * 7
+    # An existing claim cannot be repurposed with the other mode. Completed
+    # replay of the correct mode must reuse each original settlement.
+    with pytest.raises(m1.CampaignBlocked, match="claim does not match the approved digest"):
+        _cli(monkeypatch, capsysbinary, *run, fixed_plan["plan_sha256"])
+    assert _cli(monkeypatch, capsysbinary, *run, plan["plan_sha256"], "--optional-probes") == result
+    assert calls == ["GET", "POST"] * dispatches
+
+
+@pytest.mark.parametrize("fault", [
+    "future", "stale", "unmeasured", "malformed", "flat_keep", "unknown_action", "missing_action",
+    "third_probe", "ambiguous",
+])
+def test_optional_native_cli_blocks_without_reveal_or_redispatch(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary, fault,
+):
+    custody, _ = custody_fixture[3]("prepared")
+    output = tmp_path / "journal"
+    args = _optional_cli_args(custody, custody_fixture, tmp_path)
+    revealed = []
+
+    def reveal(path):
+        revealed.append(path.name)
+        return load_existing_data(path)
+
+    def respond(packet):
+        if fault == "third_probe":
+            return _optional_response(packet, "PROBE")
+        response = _optional_response(packet, "KEEP")
+        if fault == "future":
+            response["evidence_ids"].append("window:1:settled")
+        elif fault == "stale":
+            response["context_sha256"] = "0" * 64
+        elif fault == "unmeasured":
+            response["decision"] = {"action": "ADOPT", "policy_hash": "0" * 64}
+        elif fault == "malformed":
+            response["decision"]["changes"] = {"exit_sessions": 5}
+        elif fault == "flat_keep" and packet["probe_slot"] is not None:
+            response.update(response.pop("decision"))
+        elif fault == "unknown_action" and packet["probe_slot"] is not None:
+            response["decision"]["action"] = "OTHER"
+        elif fault == "missing_action" and packet["probe_slot"] is not None:
+            del response["decision"]["action"]
+        return response
+
+    monkeypatch.setattr(native, "load_existing_data", reveal)
+    calls = _optional_transport(monkeypatch, output, respond)
+    plan = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
+    run = (
+        "run", *args, "--scratch", custody_fixture[2], "--approved-plan-sha256",
+        plan["plan_sha256"], "--optional-probes",
+    )
+    if fault == "ambiguous":
+        append = m1.CampaignJournal.append
+
+        def interrupted(journal, kind, payload):
+            if kind == "worker_settled":
+                raise KeyboardInterrupt("lost response after POST")
+            return append(journal, kind, payload)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(m1.CampaignJournal, "append", interrupted)
+            with pytest.raises(KeyboardInterrupt, match="after POST"):
+                _cli(monkeypatch, capsysbinary, *run)
+        with pytest.raises(m1.UncertainDispatch, match="never redispatch"):
+            _cli(monkeypatch, capsysbinary, *run)
+    else:
+        with pytest.raises(m1.CampaignBlocked, match="invalid continuous choice"):
+            _cli(monkeypatch, capsysbinary, *run)
+    restart_blocked_choice = fault in ("flat_keep", "unknown_action", "missing_action")
+    if restart_blocked_choice:
+        assert calls == ["GET", "POST"] and revealed == [native.QUARTERS[0][1]]
+        with pytest.raises(m1.CampaignBlocked, match="invalid continuous choice"):
+            _cli(monkeypatch, capsysbinary, *run)
+        journal = m1.CampaignJournal(output)
+        assert not journal.read("continuous_probe")
+        assert len(journal.read("continuous_blocked_choice")) == 1
+        assert len(journal.read("continuous_worker_receipt")) == 1
+    attempted = 3 if fault == "third_probe" else 1
+    assert calls == ["GET", "POST"] * attempted
+    assert revealed == [native.QUARTERS[0][1]] * (2 if restart_blocked_choice or fault == "ambiguous" else 1)
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("dispatch_intent")) == attempted and not journal.read("continuous_committed")
+    assert len(journal.read("continuous_settled")) == 1
+
+
+@pytest.mark.parametrize("duplicate_member", ["decision", "action", "forced_action"])
+def test_optional_native_cli_blocks_duplicate_raw_json_members(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary, duplicate_member,
+):
+    custody, _ = custody_fixture[3]("prepared")
+    output = tmp_path / "journal"
+    args = _optional_cli_args(custody, custody_fixture, tmp_path)
+    revealed, malformed_contents = [], []
+    forced = duplicate_member == "forced_action"
+    attempted = 3 if forced else 1
+    call_id = "window:0:choice" if forced else "window:0:decision:1"
+
+    def reveal(path):
+        revealed.append(path.name)
+        return load_existing_data(path)
+
+    def respond(packet):
+        if packet["turn"] != 0:
+            return _optional_response(packet, "KEEP")
+        if forced and packet["probe_slot"] is not None:
+            return _optional_response(packet, "PROBE")
+        if not forced and packet["probe_slot"] != 1:
+            return _optional_response(packet, "KEEP")
+        response = _optional_response(packet, "KEEP" if forced else "PROBE")
+        raw = json.dumps(response)
+        if duplicate_member == "decision":
+            keep = _optional_response(packet, "KEEP")["decision"]
+            raw = '{"decision": ' + json.dumps(keep) + ", " + raw[1:]
+        elif forced:
+            assert packet["phase"] == "continuous_commit" and packet["remaining_probe_attempts"] == 0
+            raw = '{"action": "ABSTAIN", ' + raw[1:]
+        else:
+            raw = raw.replace('"decision": {', '"decision": {"action": "KEEP", ', 1)
+        assert json.loads(raw) == response  # Last-member-wins would authorize an action.
+        malformed_contents.append(raw)
+        return raw
+
+    monkeypatch.setattr(native, "load_existing_data", reveal)
+    calls = _optional_transport(monkeypatch, output, respond)
+    plan = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
+    run = (
+        "run", *args, "--scratch", custody_fixture[2], "--approved-plan-sha256",
+        plan["plan_sha256"], "--optional-probes",
+    )
+    for invocations in (1, 2):
+        with pytest.raises(m1.CampaignBlocked, match=f"continuous worker failed for {call_id}; no retry"):
+            _cli(monkeypatch, capsysbinary, *run)
+        assert calls == ["GET", "POST"] * attempted
+        assert revealed == [native.QUARTERS[0][1]] * invocations
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("continuous_probe")) == attempted - 1 and not journal.read("continuous_committed")
+    assert len(journal.read("dispatch_intent")) == len(settled := journal.read("worker_settled")) == attempted
+    assert len(journal.read("continuous_settled")) == 1
+    result = settled[-1]["payload"]["result"]
+    assert result["status"] == "malformed_response" and "response" not in result
+    assert result["usage"] == {"input_tokens": 200, "output_tokens": 20, "cached_input_tokens": 0}
+    assert malformed_contents == [result["response_text"]]
+
+
+def _assert_optional_native_cli_settles_uncanonical_json(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary, forced, malformed_raw,
+):
+    custody, _ = custody_fixture[3]("prepared")
+    output = tmp_path / "journal"
+    args = _optional_cli_args(custody, custody_fixture, tmp_path)
+    revealed, malformed_contents = [], []
+    attempted = 3 if forced else 1
+    call_id = "window:0:choice" if forced else "window:0:decision:1"
+
+    def reveal(path):
+        revealed.append(path.name)
+        return load_existing_data(path)
+
+    def respond(packet):
+        if forced and packet["turn"] == 0 and packet["probe_slot"] is not None:
+            return _optional_response(packet, "PROBE")
+        response = _optional_response(packet, "KEEP")
+        if packet["turn"] != 0:
+            return response
+        assert packet["phase"] == ("continuous_commit" if forced else m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE)
+        raw = malformed_raw(response)
+        malformed_contents.append(raw)
+        return raw
+
+    monkeypatch.setattr(native, "load_existing_data", reveal)
+    calls = _optional_transport(monkeypatch, output, respond)
+    plan = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
+    run = (
+        "run", *args, "--scratch", custody_fixture[2], "--approved-plan-sha256",
+        plan["plan_sha256"], "--optional-probes",
+    )
+    for invocations in (1, 2):
+        with pytest.raises(m1.CampaignBlocked, match=f"continuous worker failed for {call_id}; no retry"):
+            _cli(monkeypatch, capsysbinary, *run)
+        assert calls == ["GET", "POST"] * attempted
+        assert revealed == [native.QUARTERS[0][1]] * invocations
+
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("continuous_probe")) == attempted - 1 and not journal.read("continuous_committed")
+    assert len(journal.read("dispatch_intent")) == len(settled := journal.read("worker_settled")) == attempted
+    assert len(journal.read("continuous_settled")) == 1
+    assert not journal.read("worker_failed")
+    result = settled[-1]["payload"]["result"]
+    assert settled[-1]["payload"]["call_id"] == call_id
+    assert result["status"] == "malformed_response" and "response" not in result
+    assert result["usage"] == {"input_tokens": 200, "output_tokens": 20, "cached_input_tokens": 0}
+    assert result["provider_response_id"] == f"fixture-{attempted}" and result["provider_cost_usd"] == "0.001"
+    assert malformed_contents == [result["response_text"]]
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["early", "forced"])
+@pytest.mark.parametrize("nonfinite", ["1e400", "-1e400", "NaN", "Infinity", "-Infinity"])
+def test_optional_native_cli_settles_nonfinite_raw_json(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary, forced, nonfinite,
+):
+    def malformed_raw(response):
+        raw = json.dumps(response)
+        assert '"minimum_effect": 0' in raw
+        return raw.replace('"minimum_effect": 0', f'"minimum_effect": {nonfinite}', 1)
+
+    _assert_optional_native_cli_settles_uncanonical_json(
+        custody_fixture, tmp_path, monkeypatch, capsysbinary, forced, malformed_raw,
+    )
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["early", "forced"])
+def test_optional_native_cli_settles_lone_surrogate_raw_json(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary, forced,
+):
+    def malformed_raw(response):
+        response["prediction"]["rationale"] = "Invalid scalar: \ud800"
+        raw = json.dumps(response)
+        assert "\\ud800" in raw and raw.encode("utf-8")
+        return raw
+
+    _assert_optional_native_cli_settles_uncanonical_json(
+        custody_fixture, tmp_path, monkeypatch, capsysbinary, forced, malformed_raw,
+    )
+
+
+@pytest.mark.parametrize("phase", ["continuous_optional", m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE])
+def test_optional_phase_cannot_fall_through_to_legacy_transport(monkeypatch, tmp_path, phase):
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: pytest.fail("unexpected network client"))
+    result = price_volume_model.invoke_openrouter(
+        m1.BASELINE_AGENT, {"phase": phase, "experiment_contract": m1.CONTINUOUS_CONTRACT},
+        runtime={"approval": native.APPROVAL, "reasoning_effort": "medium"}, worker_dir=tmp_path,
+    )
+    assert result["stage"] == "pre_post" and result["error_type"] == "ValueError"
