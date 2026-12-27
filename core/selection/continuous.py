@@ -46,6 +46,7 @@ SCENARIOS = (BASE_COST_SCENARIO, STRESS_COST_SCENARIO)
 MAX_DECISIONS = 8
 _MAX_PROBE_ATTEMPTS = 2
 _OPTIONAL_FIXTURE_MODE = "offline_optional_fixture/v1"
+NATIVE_OPTIONAL_MODE = "native_optional_development_replay/v1"
 _FIXTURE_RUNTIME = {"model": "offline-fixture", "reasoning_effort": "none"}
 _HASH = re.compile(r"[a-f0-9]{64}")
 _PROVIDER_EVENTS = ("worker_started", "worker_settled", "worker_failed")
@@ -593,6 +594,12 @@ def _request(
                 "commit now if another test would not inform the decision."
             )
             contract["minimum_effect"] += " PROBE always needs a positive threshold."
+        if phase == m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE:
+            fields["instruction"] += (
+                " Use the required decision object for the action-specific fields "
+                "(action plus policy_hash for a commitment, or action, parent_policy_hash, changes and "
+                "decision_impact for a probe). Keep context_sha256, evidence_ids and prediction at the top level."
+            )
 
     def packet():
         fields["evidence_ids"] = list(dict.fromkeys([
@@ -692,12 +699,35 @@ def _optional_proposal(raw: object) -> dict[str, Any]:
     return {key: value for key, value in raw.items() if key not in ("action", "decision_impact")}
 
 
+def _native_optional_action(raw: object) -> dict[str, Any] | None:
+    """Normalize a recognized wire decision for causal validation."""
+    branch = raw.get("decision") if isinstance(raw, dict) else None
+    action = branch.get("action") if isinstance(branch, dict) else None
+    committing = action in ("KEEP", "ADOPT", "ABSTAIN")
+    if not committing and action != "PROBE":
+        return None
+    schema = m1.CONTINUOUS_OPTIONAL_SCHEMA
+    fields = schema["properties"]["decision"]["anyOf"][int(committing)]["required"]
+    if (
+        not isinstance(raw, dict) or set(raw) != set(schema["required"])
+        or not isinstance(branch, dict) or set(branch) != set(fields)
+    ):
+        # A malformed commitment still fails as a commitment, not a second
+        # chance to submit it as a probe. Malformed probes spend their slot.
+        return {"action": action} if committing else {}
+    return {**{key: val for key, val in raw.items() if key != "decision"}, **branch}
+
+
 def _run_locked(
     output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, worker, scratch,
     approval=None, before_dispatch=None,
 ):
     if plan.get("mode") == _OPTIONAL_FIXTURE_MODE and (approval is not None or before_dispatch is not None):
         raise m1.CampaignBlocked("optional probes are an offline fixture only")
+    if plan.get("mode") == NATIVE_OPTIONAL_MODE and (
+        approval is None or plan.get("approval") != approval or before_dispatch is None
+    ):
+        raise m1.CampaignBlocked("native optional replay requires its locked approval and preflight")
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("continuous replay plan differs from the approved digest")
     agent = researcher.agent
@@ -793,17 +823,26 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         incumbent = schedule[-1].policy
         probes = []
         seen = {m1.policy_hash(incumbent)}
-        optional = plan["mode"] == _OPTIONAL_FIXTURE_MODE
+        native_optional = plan["mode"] == NATIVE_OPTIONAL_MODE
+        optional = native_optional or plan["mode"] == _OPTIONAL_FIXTURE_MODE
+        probe_phase = m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE if native_optional else (
+            "continuous_optional" if optional else "continuous_probe"
+        )
         for slot in range(1, _MAX_PROBE_ATTEMPTS + 1):
             evidence_id = f"window:{index}:probe:{slot}"
             request = _request(
-                "continuous_optional" if optional else "continuous_probe",
+                probe_phase,
                 index, settled, history, incumbent, probes, slot,
                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
             )
             call_id = f"window:{index}:decision:{slot}" if optional else evidence_id
             raw = _output(tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch))
             if optional:
+                if native_optional:
+                    raw = _native_optional_action(raw)
+                    if raw is None:
+                        # An unrecognized wire action is not permission to probe again.
+                        break
                 if isinstance(raw, dict) and raw.get("action") in ("KEEP", "ADOPT", "ABSTAIN"):
                     break
                 try:
