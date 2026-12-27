@@ -45,8 +45,8 @@ P0 = PolicySpec()
 SCENARIOS = (BASE_COST_SCENARIO, STRESS_COST_SCENARIO)
 MAX_DECISIONS = 8
 _MAX_PROBE_ATTEMPTS = 2
-_OPTIONAL_FIXTURE_MODE = "offline_optional_fixture/v1"
-NATIVE_OPTIONAL_MODE = "native_optional_development_replay/v1"
+_OPTIONAL_FIXTURE_MODE = "offline_optional_fixture/v2"
+NATIVE_OPTIONAL_MODE = "native_optional_development_replay/v2"
 _FIXTURE_RUNTIME = {"model": "offline-fixture", "reasoning_effort": "none"}
 _HASH = re.compile(r"[a-f0-9]{64}")
 _PROVIDER_EVENTS = ("worker_started", "worker_settled", "worker_failed")
@@ -497,6 +497,30 @@ def _probe_metrics(data, schedule, window, start, end, boundary, policy):
     return _window_metrics(_evaluate(data, edited, start, end, boundary), window)
 
 
+def _entry_feedback(
+    active: PolicyActivation, factual: dict[str, Any], alternative: dict[str, Any],
+) -> dict[str, Any]:
+    def summary(rows):
+        return {
+            name: {
+                "total_return": row["metrics"]["total_return"],
+                "max_window_drawdown": row["metrics"]["max_drawdown"],
+                "closed_trades": row["metrics"]["closed_trade_count"],
+                "buy_fills": row["diagnostics"]["buy_fills"],
+                "mean_close_exposure": row["diagnostics"]["mean_close_exposure"],
+            }
+            for name, row in rows.items()
+        }
+
+    entries_on, entries_off = (factual, alternative) if active.allow_entries else (alternative, factual)
+    return {
+        "policy_hash": m1.policy_hash(active.policy),
+        "factual_entries_enabled": active.allow_entries,
+        "entries_on": summary(entries_on),
+        "entries_off": summary(entries_off),
+    }
+
+
 def _complete(results: dict[str, Any]) -> bool:
     return all(row["status"] == "complete" for row in results.values())
 
@@ -576,6 +600,12 @@ def _request(
     }
 
     if optional_probes:
+        if "matched_entry_feedback" in settled:
+            fields["diagnostic_scope"] += (
+                " Matched entry feedback replays this settled window from the same starting account and policy, "
+                "preserving pending orders and exits; only new entry permission changes. Returns and window "
+                "drawdown are fractions. The alternative is retrospective, not portfolio history or a forecast."
+            )
         remaining = _MAX_PROBE_ATTEMPTS - len(probes)
         fields["remaining_probe_attempts"] = remaining
         contract = fields["hypothesis_contract"]
@@ -755,6 +785,8 @@ def _run_locked(
 
 
 def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
+    native_optional = plan["mode"] == NATIVE_OPTIONAL_MODE
+    optional = native_optional or plan["mode"] == _OPTIONAL_FIXTURE_MODE
     start = windows[0].sessions[0]
     schedule = (PolicyActivation(start, P0),)
     control_schedule = schedule
@@ -782,24 +814,45 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         if previous is not None:
             _check_carry(previous, results, windows[index - 1].sessions[-1], window.sessions[0])
         measured, baseline = _window_metrics(results, window), _window_metrics(control, window)
-        feedback = None
+        feedback = entry_alternative = None
+        active = schedule[-1]
+        if actions and optional:
+            alternate_schedule = (
+                *schedule[:-1], PolicyActivation(active.session, active.policy, allow_entries=not active.allow_entries),
+            )
+            alternate = _evaluate(data, alternate_schedule, start, end, intermediate)
+            if not _complete(alternate):
+                tape.record("continuous_incomplete", {
+                    "window": index, "reason": "matched_entry_alternative_incomplete",
+                    "account_sha256": m1.content_hash(results),
+                    "alternate_account_sha256": m1.content_hash(alternate),
+                })
+                raise m1.CampaignBlocked("incomplete matched entry alternative")
+            _check_carry(previous, alternate, windows[index - 1].sessions[-1], window.sessions[0])
+            entry_alternative = _window_metrics(alternate, window)
         if actions:
-            active, prior = schedule[-1], prior_schedule[-1]
+            prior = prior_schedule[-1]
             if active.policy == prior.policy and active.allow_entries == prior.allow_entries:
                 # An unchanged action has no distinct counterfactual. Keep the
                 # account measurements without grading its directional forecast against itself.
                 feedback = {"verdict": "inconclusive", "signed_effects": {}, "reason": "unchanged_action"}
             else:
-                incumbent = _evaluate(data, prior_schedule, start, end, intermediate)
+                # When only entry permission changed, toggling it back is
+                # equivalent to simply continuing the prior activation.
+                incumbent_metrics = (
+                    entry_alternative if entry_alternative is not None and active.policy == prior.policy else
+                    _window_metrics(_evaluate(data, prior_schedule, start, end, intermediate), window)
+                )
                 prediction = actions[-1]["choice"]["prediction"]
                 feedback = m1._hypothesis_outcome(
-                    {"response": {"prediction": prediction}},
-                    research_utility(_window_metrics(incumbent, window), measured),
+                    {"response": {"prediction": prediction}}, research_utility(incumbent_metrics, measured),
                 )
         settled = {
             "evidence_id": f"window:{index}:settled", "start": window.sessions[0], "end": end,
             "portfolio": measured, "fixed_p0": baseline, "previous_prediction_outcome": feedback,
         }
+        if entry_alternative is not None:
+            settled["matched_entry_feedback"] = _entry_feedback(active, measured, entry_alternative)
         receipt = {
             **settled, "input_prefix_sha256": window.prefix_sha256,
             "account_sha256": m1.content_hash(results), "p0_sha256": m1.content_hash(control),
@@ -823,8 +876,6 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
         incumbent = schedule[-1].policy
         probes = []
         seen = {m1.policy_hash(incumbent)}
-        native_optional = plan["mode"] == NATIVE_OPTIONAL_MODE
-        optional = native_optional or plan["mode"] == _OPTIONAL_FIXTURE_MODE
         probe_phase = m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE if native_optional else (
             "continuous_optional" if optional else "continuous_probe"
         )
@@ -863,9 +914,12 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                     seen.add(key)
                     args = (data, schedule, window, start, end, intermediate)
                     # Both sidecars enable entries; the settled account may have abstained.
-                    parent_metrics = (
-                        measured if parent == incumbent and schedule[-1].allow_entries else _probe_metrics(*args, parent)
-                    )
+                    if parent == incumbent and active.allow_entries:
+                        parent_metrics = measured
+                    elif parent == incumbent and entry_alternative is not None:
+                        parent_metrics = entry_alternative
+                    else:
+                        parent_metrics = _probe_metrics(*args, parent)
                     candidate_metrics = _probe_metrics(*args, candidate)
                     score = research_utility(baseline, candidate_metrics)
                     field = next(iter(raw["changes"]))

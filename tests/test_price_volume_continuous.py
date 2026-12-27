@@ -240,6 +240,7 @@ def test_eight_decisions_continuous_and_replayed(tmp_path, replay_fixture):
 
     def worker(agent, request, **kwargs):
         assert request["settled_account"]["end"] == requested[-1]
+        assert "matched_entry_feedback" not in request["settled_account"]
         # The next date and prefix pin cannot enter a worker packet.
         if len(requested) < len(windows):
             assert windows[len(requested)].sessions[0] not in str(request)
@@ -249,6 +250,7 @@ def test_eight_decisions_continuous_and_replayed(tmp_path, replay_fixture):
     result = run(reveal=reveal, worker=worker)
     assert requested == [window.sessions[-1] for window in windows]
     assert len(result["settlements"]) == 9
+    assert all("matched_entry_feedback" not in row for row in result["settlements"])
     assert [row["choice"]["action"] for row in result["commitments"]] == ["ADOPT", "ABSTAIN", *["KEEP"] * 6]
     assert len(m1.CampaignJournal(output).read("dispatch_intent")) == 24
     assert len(m1.CampaignJournal(output).read("continuous_worker_receipt")) == 24
@@ -761,10 +763,11 @@ def test_no_change_commitment_has_no_directional_evidence(tmp_path, replay_fixtu
     assert run(worker=lambda *a, **kw: pytest.fail("settlement redispatched")) == result
 
 
-def _optional_runner(tmp_path, fixture, *, name="optional"):
+def _optional_runner(tmp_path, fixture, *, name="optional", window_count=2):
     from core.selection.continuous import plan_optional_replay, run_optional_replay
 
-    data, warmup, windows, researcher, _ = _two_windows(fixture)
+    data, warmup, windows, researcher, _ = fixture
+    windows = windows[:window_count]
     plan = plan_optional_replay(warmup, windows, researcher)
     output = tmp_path / name
     scratch = tmp_path / "scratch"
@@ -785,13 +788,16 @@ def _optional_response(request, action, *, changes=None, impact="If drawdown fal
     feedback = request["sequential_feedback"]
     if feedback and feedback["evidence_id"] not in evidence:
         evidence.append(feedback["evidence_id"])
+    unchanged = (action == "KEEP" and request["incumbent_entries_enabled"]) or (
+        action == "ABSTAIN" and not request["incumbent_entries_enabled"]
+    )
     response = {
         "context_sha256": request["context_sha256"],
         "evidence_ids": evidence,
         "prediction": {
             "rationale": "Test if the change reduces drawdown relative to its reference.",
             "metric": "max_drawdown", "direction": "decrease",
-            "minimum_effect": 0 if action == "KEEP" else 0.001,
+            "minimum_effect": 0 if unchanged else 0.001,
             "prior_verdict": feedback["hypothesis_outcome"]["verdict"] if feedback else None,
         },
         "action": action,
@@ -812,6 +818,106 @@ def _optional_response(request, action, *, changes=None, impact="If drawdown fal
         "status": "complete", "usage": {"input_tokens": 1, "output_tokens": 1},
         "provider_cost_usd": "0", "response": response,
     }
+
+
+@pytest.mark.parametrize("close, direction", [(26, 1), (17, -1)])
+def test_optional_entry_feedback_matches_same_account_and_preserves_pending_order(
+    tmp_path, price_volume_market_factory, close, direction,
+):
+    from core import price_volume_agents as m1
+    from core.price_volume_episodes import ResearcherArtifact
+    from core.price_volume_research import research_prefix_digest
+    from core.selection.continuous import Window
+
+    data = price_volume_market_factory(
+        sessions=220,
+        close_overrides={
+            ("BBB", 204): 43, ("AAA", 206): 22, ("AAA", 207): 22,
+            ("AAA", 208): close, ("AAA", 209): close,
+        },
+        volume_overrides={("BBB", 204): 1800, ("AAA", 206): 1800},
+    )
+    sessions = data["sessions"]
+    windows = tuple(
+        Window(part, research_prefix_digest(_prefix(data, part[-1]), part[-1]))
+        for part in (sessions[200:205], sessions[205:210], sessions[210:215], sessions[215:220])
+    )
+    researcher = ResearcherArtifact.from_agent(m1.BASELINE_AGENT)
+    output, run = _optional_runner(tmp_path, (data, sessions[:200], windows, researcher, None), window_count=4)
+    packets = []
+
+    def worker(_agent, request, **_):
+        packets.append(request)
+        return _optional_response(request, "ABSTAIN" if request["turn"] < 2 else "KEEP")
+
+    result = run(worker)
+    assert len(packets) == 3
+    assert "matched_entry_feedback" not in packets[0]["settled_account"]
+    prior, paused, repeated, reenabled = result["settlements"]
+    assert "matched_entry_feedback" not in prior
+    assert [row["matched_entry_feedback"]["factual_entries_enabled"] for row in (
+        paused, repeated, reenabled,
+    )] == [False, False, True]
+    for packet, receipt in zip(packets[1:], (paused, repeated), strict=True):
+        assert packet["settled_account"]["matched_entry_feedback"] == receipt["matched_entry_feedback"]
+        assert packet["settled_account"]["evidence_id"] in packet["evidence_ids"]
+        assert packet["remaining_probe_attempts"] == 2 and not packet["probes"]
+    assert repeated["previous_prediction_outcome"] == {
+        "verdict": "inconclusive", "signed_effects": {}, "reason": "unchanged_action",
+    }
+
+    pair = paused["matched_entry_feedback"]
+    assert pair["policy_hash"] == m1.policy_hash(PolicySpec())
+    assert set(pair["entries_on"]) == set(pair["entries_off"]) == {"base", "stress"}
+    for scenario in ("base", "stress"):
+        on, off = pair["entries_on"][scenario], pair["entries_off"][scenario]
+        # Both arms execute the pending BBB buy. Only ON opens AAA.
+        assert (on["buy_fills"], off["buy_fills"]) == (2, 1)
+        assert off["total_return"] == paused["portfolio"][scenario]["metrics"]["total_return"]
+        assert off["max_window_drawdown"] == paused["portfolio"][scenario]["metrics"]["max_drawdown"]
+        assert paused["previous_prediction_outcome"]["signed_effects"][scenario] == pytest.approx(
+            on["max_window_drawdown"] - off["max_window_drawdown"],
+        )
+        assert direction * (on["total_return"] - off["total_return"]) > 0
+        fills = result["account"][scenario]["fills"]
+        assert (fills[0]["ticker"], fills[0]["date"]) == ("BBB", sessions[205])
+        assert not [fill for fill in fills if fill["ticker"] == "AAA"]
+        assert repeated["matched_entry_feedback"]["entries_on"][scenario]["buy_fills"] == 0
+    assert not m1.CampaignJournal(output).read("continuous_probe")
+
+
+@pytest.mark.parametrize("fault, reason", [
+    ("incomplete", "incomplete matched entry alternative"),
+    ("different_history", "portfolio history changed at a boundary"),
+])
+def test_optional_entry_feedback_blocks_bad_alternative(
+    tmp_path, replay_fixture, monkeypatch, fault, reason,
+):
+    from core import price_volume_agents as m1
+    from core.selection import continuous
+
+    output, run = _optional_runner(tmp_path, replay_fixture, window_count=3)
+    original = continuous._evaluate
+
+    def evaluate(data, schedule, start, end, boundary):
+        rows = original(data, schedule, start, end, boundary)
+        if len(schedule) == 2 and not schedule[-1].allow_entries:
+            if fault == "incomplete":
+                rows["stress"]["status"] = "incomplete"
+            else:
+                rows["stress"]["daily_equity"][0]["equity"] += 1
+        return rows
+
+    monkeypatch.setattr(continuous, "_evaluate", evaluate)
+
+    def worker(_agent, request, **_):
+        assert request["turn"] == 0, "bad feedback must not dispatch"
+        return _optional_response(request, "KEEP")
+
+    with pytest.raises(m1.CampaignBlocked, match=reason):
+        run(worker)
+    journal = m1.CampaignJournal(output)
+    assert len(journal.read("dispatch_intent")) == len(journal.read("continuous_settled")) == 1
 
 
 @pytest.mark.parametrize("probes", [0, 1, 2])
@@ -906,22 +1012,27 @@ def test_optional_blocks_invalid_commit_before_next_reveal(tmp_path, replay_fixt
     assert not journal.read("continuous_committed")
 
 
-@pytest.mark.parametrize("event", ["continuous_probe", "continuous_committed"])
+@pytest.mark.parametrize("event", ["continuous_probe", "continuous_committed", "matched_settlement"])
 def test_optional_restarts_from_durable_branch_without_redispatch(tmp_path, monkeypatch, replay_fixture, event):
     from core import price_volume_agents as m1
 
-    output, run = _optional_runner(tmp_path, replay_fixture)
+    window_count = 3 if event == "matched_settlement" else 2
+    output, run = _optional_runner(tmp_path, replay_fixture, window_count=window_count)
     original = m1.CampaignJournal.append
     seen_slots = []
 
     def crash(self, event_type, payload):
         result = original(self, event_type, payload)
-        if event_type == event:
+        if event_type == event or (
+            event == "matched_settlement" and event_type == "continuous_settled" and "matched_entry_feedback" in payload
+        ):
             raise InterruptedError("after durable record")
         return result
 
     def worker(_agent, request, **_):
         seen_slots.append(request["probe_slot"])
+        if request["turn"] > 0:
+            return _optional_response(request, "KEEP")
         return _optional_response(request, "PROBE" if request["probe_slot"] == 1 else "ADOPT")
 
     with monkeypatch.context() as patch:
@@ -929,8 +1040,10 @@ def test_optional_restarts_from_durable_branch_without_redispatch(tmp_path, monk
         with pytest.raises(InterruptedError, match="after durable"):
             run(worker)
     result = run(worker)
-    baseline, uninterrupted = _optional_runner(tmp_path, replay_fixture, name="optional-baseline")
-    assert seen_slots == [1, 2]
+    baseline, uninterrupted = _optional_runner(
+        tmp_path, replay_fixture, name="optional-baseline", window_count=window_count,
+    )
+    assert seen_slots == ([1, 2, 1] if event == "matched_settlement" else [1, 2])
     assert result == uninterrupted(worker)
     assert m1.CampaignJournal(output).read() == m1.CampaignJournal(baseline).read()
 
@@ -961,7 +1074,8 @@ def test_optional_requests_are_invariant_to_later_changes(tmp_path, replay_fixtu
     from core import price_volume_agents as m1
     from core.price_volume_research import research_prefix_digest
 
-    data, warmup, windows, researcher, fixed_plan = _two_windows(replay_fixture)
+    data, warmup, windows, researcher, fixed_plan = replay_fixture
+    windows = windows[:3]
     future = _prefix(data, windows[-1].sessions[-1])
     rows = future["bars"]["date"] == windows[-1].sessions[-1]
     future["bars"].loc[rows, "volume"] *= 2
@@ -970,16 +1084,19 @@ def test_optional_requests_are_invariant_to_later_changes(tmp_path, replay_fixtu
     ))
 
     def worker(_agent, request, **_):
+        if request["turn"] > 0:
+            assert "matched_entry_feedback" in request["settled_account"]
+            return _optional_response(request, "KEEP")
         return _optional_response(request, "PROBE" if request["probe_slot"] == 1 else "ADOPT")
 
-    left, run_left = _optional_runner(tmp_path, replay_fixture)
+    left, run_left = _optional_runner(tmp_path, replay_fixture, window_count=3)
     right, run_right = _optional_runner(
-        tmp_path, (future, warmup, changed, researcher, fixed_plan), name="optional-future",
+        tmp_path, (future, warmup, changed, researcher, fixed_plan), name="optional-future", window_count=3,
     )
     original, altered = run_left(worker), run_right(worker)
     assert original["plan_sha256"] != altered["plan_sha256"]
     assert original["commitments"] == altered["commitments"]
-    assert original["settlements"][0] == altered["settlements"][0]
+    assert original["settlements"][:-1] == altered["settlements"][:-1]
     assert original["settlements"][-1]["input_prefix_sha256"] != altered["settlements"][-1]["input_prefix_sha256"]
     assert m1.CampaignJournal(left).read("dispatch_intent") == m1.CampaignJournal(right).read("dispatch_intent")
 
