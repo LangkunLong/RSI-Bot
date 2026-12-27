@@ -147,7 +147,11 @@ def prepare(corpus: Path, custody: Path) -> dict[str, Any]:
     return registry
 
 
-def _locked_inputs(custody: Path, artifact: Path, output: Path, *, optional_probes: bool = False):
+def _locked_inputs(
+    custody: Path, artifact: Path, output: Path, *, optional_probes: bool = False, recover_commitments: bool = False,
+):
+    if recover_commitments and not optional_probes:
+        raise ValueError("commitment recovery requires the optional-probe mode")
     source = _source()
     if custody != custody.resolve() or artifact != artifact.resolve():
         raise ValueError("use literal custody and researcher artifact paths, not aliases")
@@ -194,20 +198,25 @@ def _locked_inputs(custody: Path, artifact: Path, output: Path, *, optional_prob
     if optional_probes:
         plan["mode"] = continuous.NATIVE_OPTIONAL_MODE
         plan["max_probe_attempts_per_decision"] = plan.pop("probes_per_decision")
+    if recover_commitments:
+        plan.update(mode=continuous.NATIVE_RECOVERY_MODE, commitment_recovery=continuous.RECOVERY_POLICY.copy())
     plan["plan_sha256"] = m1.content_hash(plan)
     return plan, warmup, windows, researcher
 
 
-def plan_replay(custody: Path, artifact: Path, *, output: Path, optional_probes: bool = False) -> dict[str, Any]:
+def plan_replay(
+    custody: Path, artifact: Path, *, output: Path, optional_probes: bool = False, recover_commitments: bool = False,
+) -> dict[str, Any]:
     """Offline: compute the approval candidate without parsing later price rows."""
     return _locked_inputs(
         custody.absolute(), artifact.absolute(), output.absolute(), optional_probes=optional_probes,
+        recover_commitments=recover_commitments,
     )[0]
 
 
 def run_replay(
     output: Path, *, custody: Path, artifact: Path, scratch: Path, approved_plan_sha256: str,
-    optional_probes: bool = False,
+    optional_probes: bool = False, recover_commitments: bool = False,
 ):
     """Run only an exact separately approved native plan. Never inject a worker or reveal callback."""
     output, custody, artifact, scratch = (p.absolute() for p in (output, custody, artifact, scratch))
@@ -215,7 +224,9 @@ def run_replay(
         raise ValueError("use literal native paths, not aliases")
     claim = continuous.paid_execution(output)["claim"]
     _disjoint(CHECKOUT, output, custody, artifact, scratch, Path(claim))
-    plan, warmup, windows, researcher = _locked_inputs(custody, artifact, output, optional_probes=optional_probes)
+    plan, warmup, windows, researcher = _locked_inputs(
+        custody, artifact, output, optional_probes=optional_probes, recover_commitments=recover_commitments,
+    )
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("native replay requires the exact separately approved canonical plan digest")
     registered = {row["cutoff"]: row["files"] for row in plan["custody"]["prefixes"]}
@@ -280,6 +291,8 @@ def main():
         else:
             task.add_argument("--researcher", type=Path, required=True)
             task.add_argument("--optional-probes", action="store_true", help="use the separately approved optional mode")
+            task.add_argument("--recover-commitments", action="store_true",
+                              help="opt into v3 commitment recovery with --optional-probes")
             task.add_argument("--output", type=Path, required=True, help="same literal journal directory in plan and run")
         if command == "run":
             task.add_argument("--scratch", type=Path, required=True)
@@ -288,11 +301,15 @@ def main():
     if args.operation == "prepare":
         result = prepare(args.corpus, args.custody)
     elif args.operation == "plan":
-        result = plan_replay(args.custody, args.researcher, output=args.output, optional_probes=args.optional_probes)
+        result = plan_replay(
+            args.custody, args.researcher, output=args.output, optional_probes=args.optional_probes,
+            recover_commitments=args.recover_commitments,
+        )
     else:
         result = run_replay(
             args.output, custody=args.custody, artifact=args.researcher, scratch=args.scratch,
             approved_plan_sha256=args.approved_plan_sha256, optional_probes=args.optional_probes,
+            recover_commitments=args.recover_commitments,
         )
     sys.stdout.buffer.write(m1.canonical_json_bytes(result))
 

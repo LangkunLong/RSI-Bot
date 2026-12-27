@@ -83,5 +83,26 @@ complete protocols, not optional stopping or matched feedback in isolation.
 Fewer calls alone are not success. No new model calls, unseen-data tests,
 forward deployment or collector changes are authorized here.
 
+## Invalid commitment recovery (v3, opt-in)
+
+Use both `--optional-probes` and `--recover-commitments` on `plan` and `run` for
+a fresh, separately approved v3 replay. Fixed-two and the legacy v2 optional
+mode keep their existing behavior. An old journal cannot adopt the new plan.
+
+If a fully metered response matches the current context but its commitment
+fails local validation, record the rejection. With a call slot left in that
+decision's budget, ask once for a valid commitment with the same revealed
+evidence and the validation reason. The researcher can choose any eligible
+action; this is not another probe. The response reuses the existing validator
+and counts toward the unchanged three-call boundary and 21-call replay limits.
+
+If no slot remains or that correction is also semantically invalid, record
+`NO_VALID_COMMITMENT` and carry the current policy and entry permission forward.
+Positions, exits and pending orders remain in the actual account. This is not a
+model choice or forecast; its outcome is not graded as one. Reports distinguish
+first-pass decisions, corrected decisions and missing decisions. Wrong contexts,
+unrecognized actions, uncertain dispatch, invalid receipts and input
+integrity failures still block. No future observations enter a correction.
+
 [metareasoning]: https://doi.org/10.1016/0004-3702(91)90015-C
 [stopping]: https://proceedings.mlr.press/v306/xie26c.html
