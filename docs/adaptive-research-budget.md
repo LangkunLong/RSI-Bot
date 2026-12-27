@@ -41,6 +41,14 @@ another test if uncertainty remains, including after a successful first probe.
   measured parent in the settled window. A commitment forecast compares next
   window against continuing the same incumbent and entry permission, not
   fixed P0. Record both cost scenarios.
+- After a window settles under an optional researcher decision, the next
+  packet also compares entries enabled and disabled on that same settled
+  window, holding the starting account, pending orders, exit rules, chosen
+  policy and costs fixed. Both branches report return, window drawdown,
+  exposure and fills for both cost scenarios. Only the factual branch carries
+  into the next window. The alternative is not a forecast, a prescription to
+  trade, or a new probe or model call. There is no comparison before the
+  first decision, and the default fixed-two runner does not add this field.
 - Synthetic checks exercise all three paths, verify the cap, reject stale or
   future citations and unmeasured adoption, reconstruct decisions after a
   restart without repeating calls, and check that later data cannot alter
@@ -58,19 +66,22 @@ reserves the same maximum 21 dispatches (up to 2 probes plus 1 commitment
 across 7 decisions) and $8.0941056 worst-case budget as fixed-two. That ceiling
 is a software limit, **not** approval to spend. Provider preflight, receipts,
 and fail-closed handling of uncertain attempts are the same as fixed-two.
-The new option is verified with synthetic inputs and mock HTTP only; live
-acceptance of the new structured response is not yet verified.
+The matched feedback uses the version-2 optional plan and requires fresh
+approval; it does not rewrite version-1 journals. Synthetic and mock HTTP
+checks validate the controller, not whether a model will act on the feedback.
 
 If a later evaluation is separately approved, compare optional stopping with
-the original fixed-two arm under the same maximum calls, costs, information
-and strategy rules. Predefine how to compare decisions, outcomes and research
-effort; report attempts, measured calls and cost. If possible record a
-provisional choice before the next test to distinguish confirming evidence
-from a decision change. This integration does not record a provisional choice, so it
-cannot isolate whether an individual probe changed the final decision.
-The prompt also differs, so this compares the two complete protocols, not
-stopping in isolation. Fewer calls alone are not success. No new model calls,
-unseen-data tests, forward deployment or collector changes are authorized here.
+the original fixed-two arm under the same maximum calls, costs, revealed
+market history and strategy rules. Predefine how to compare decisions,
+outcomes and research effort; report attempts, measured calls and cost. If
+possible, record a provisional choice before the next test to distinguish
+confirming evidence from a decision change. This integration does not record
+a provisional choice, so it cannot isolate whether an individual probe changed
+the final decision.
+The prompts and matched entry feedback differ, so this compares the two
+complete protocols, not optional stopping or matched feedback in isolation.
+Fewer calls alone are not success. No new model calls, unseen-data tests,
+forward deployment or collector changes are authorized here.
 
 [metareasoning]: https://doi.org/10.1016/0004-3702(91)90015-C
 [stopping]: https://proceedings.mlr.press/v306/xie26c.html

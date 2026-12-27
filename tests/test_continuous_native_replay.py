@@ -979,6 +979,10 @@ def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
 ):
     if route == "adopt":
         _set_active_optional_fixture(custody_fixture, price_volume_market_factory, monkeypatch)
+    if route == "cap":
+        agent = ResearcherArtifact.from_agent({**m1.BASELINE_AGENT, "research_notes": "x" * 5500})
+        custody_fixture[1].write_bytes(agent.contents)
+        monkeypatch.setattr(native, "RESEARCHER", agent.sha256)
     custody, fixed_plan = custody_fixture[3]("prepared")
     output = tmp_path / "journal"
     args = _optional_cli_args(custody, custody_fixture, tmp_path)
@@ -987,6 +991,13 @@ def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
     def respond(packet):
         packets.append(packet)
         turn, slot = packet["turn"], packet["probe_slot"]
+        matched = packet["settled_account"].get("matched_entry_feedback")
+        if turn == 0:
+            assert matched is None
+        else:
+            assert matched["policy_hash"] == packet["incumbent_policy_hash"]
+            assert matched["factual_entries_enabled"] == packet["incumbent_entries_enabled"]
+            assert set(matched["entries_on"]) == set(matched["entries_off"]) == {"base", "stress"}
         assert "continuing the same incumbent next window" in packet["hypothesis_contract"]["test"]
         if slot is not None:
             assert packet["remaining_probe_attempts"] == 3 - slot
@@ -994,8 +1005,10 @@ def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
         if route == "adopt" and turn == 0:
             return _optional_response(packet, "PROBE" if slot == 1 else "ADOPT")
         if route == "cap" and slot is not None:
-            return _optional_response(packet, "PROBE", impact="" if turn == 0 and slot == 1 else "Test it.")
-        return _optional_response(packet, "ABSTAIN" if route == "stop" and turn == 0 else "KEEP")
+            response = _optional_response(packet, "PROBE", impact="" if turn == 0 and slot == 1 else "Test it.")
+            response["prediction"]["rationale"] += " 調" * 1000
+            return response
+        return _optional_response(packet, "ABSTAIN" if route == "stop" and turn < 2 else "KEEP")
 
     calls = _optional_transport(monkeypatch, output, respond)
     plan = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
@@ -1032,7 +1045,9 @@ def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
     ) if packet["probe_slot"] is not None)
     probes = [row["payload"] for row in journal.read("continuous_probe")]
     if route == "stop":
-        assert not probes and result["commitments"][0]["choice"]["action"] == "ABSTAIN"
+        assert not probes
+        assert [row["choice"]["action"] for row in result["commitments"]] == ["ABSTAIN", "ABSTAIN", *["KEEP"] * 5]
+        assert result["settlements"][2]["previous_prediction_outcome"]["reason"] == "unchanged_action"
     elif route == "adopt":
         assert len(probes) == 1 and probes[0]["eligible"]
         assert result["commitments"][0]["choice"]["action"] == "ADOPT"
@@ -1041,6 +1056,8 @@ def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
         assert [row["status"] for row in probes] == ["invalid", "measured"] + ["measured", "duplicate"] * 6
         assert all("metrics" not in row for row in probes if row["status"] != "measured")
         assert [row["choice"]["action"] for row in result["commitments"]] == ["KEEP"] * 7
+        assert any(packet.get("omitted_older_decisions") == 1 for packet in packets)
+        assert any(probe.get("rationale_truncated") for packet in packets for probe in packet["probes"])
     # An existing claim cannot be repurposed with the other mode. Completed
     # replay of the correct mode must reuse each original settlement.
     with pytest.raises(m1.CampaignBlocked, match="claim does not match the approved digest"):
