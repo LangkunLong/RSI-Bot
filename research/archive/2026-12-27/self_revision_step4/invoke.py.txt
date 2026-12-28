@@ -1,0 +1,40 @@
+import sys,os,json,re,hashlib,subprocess
+from pathlib import Path
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+def check(ok,msg):
+    if not ok:raise ValueError(msg)
+def sha(b):return hashlib.sha256(b).hexdigest()
+def strict(s):
+    def pairs(items):
+        check(len(dict(items))==len(items),'duplicate')
+        return dict(items)
+    return json.loads(s,object_pairs_hook=pairs)
+def verify(d,pin):
+    check(d==D==D.resolve() and Path(__file__).resolve()==D/'invoke.py','path')
+    raw=(D/'lock.json').read_bytes()
+    check(sha(raw)==pin,'lock')
+    lock=strict(raw)
+    check(set(p.name for p in D.iterdir())==set(lock['members'])|{'lock.json'},'members')
+    for p in D.iterdir():
+        check(p.is_file() and not p.is_symlink() and sha(p.read_bytes())==lock['members'].get(p.name,pin),'digest')
+    def git(*args):return subprocess.check_output(['git','-C',str(REPO),*args]).decode().strip()
+    check(git('rev-parse','HEAD','HEAD^{tree}').split()==lock['source'] and not git('status','--porcelain') and not list((REPO/'core').glob('*.so')),'checkout')
+    check(lock['output']==str(OUT) and not os.path.lexists(OUT),'exclusive')
+    sys.path[:0]=[str(D),str(REPO)]
+    return lock
+def authorize(lock,pin,r,g):
+    check(r==lock['runtime'],'runtime')
+    check(set(g)=={'owner_approved','owner_message_id','lock_sha256'} and g['owner_approved'] is True and g['lock_sha256']==pin and re.fullmatch('Sentinel_[a-f0-9]{32}',g['owner_message_id'] or ''),'inert or invalid grant')
+if __name__=='__main__':
+    pin,g,r=sys.argv[1:]
+    lock=verify(Path(__file__).resolve().parent,pin)
+    import reflect
+    wire=reflect.wire(lock['approval'])
+    check(sha(wire)==lock['wire_sha256'],'wire')
+    grant=strict(Path(g).read_bytes())
+    authorize(lock,pin,strict(Path(r).read_bytes()),grant)
+    os.umask(0o077)
+    OUT.mkdir(mode=0o700)
+    reflect.execute(OUT,lock['approval'],wire,pin,grant)

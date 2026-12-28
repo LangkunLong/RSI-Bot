@@ -1,0 +1,29 @@
+--- base/current_entry_evaluator.py
++++ candidate/continuous_entry_evaluator.py
+@@ -414,8 +414,24 @@
+         or any(not isinstance(item, PolicyActivation) for item in schedule)
+     ):
+         raise ValueError("continuous evaluation requires a dated policy schedule and boundary flag")
+-    if any(item.policy.entry_rule in ("expression", "cash") for item in schedule):
+-        raise ValueError("private entry-expression smoke permits fixed-policy evaluation only")
++    # This private integration qualifies the exact existing S0/S1 entry-only
++    # grammar under a common 10-session exit rule. All holdings therefore
++    # retain the same exit horizon across activations. The shared evaluator
++    # settles the preceding close's frozen intents at the open before this
++    # close's activation, and its cash signal predicate returns no NEW entries.
++    policies = tuple(item.policy for item in schedule)
++    if opening_policy is not None:
++        policies += (opening_policy,)
++    for entry_policy in policies:
++        if type(entry_policy) is not PolicySpec or entry_policy.entry_rule not in (
++            "breakout", "expression", "cash",
++        ) or entry_policy.exit_sessions != 10:
++            raise ValueError("continuous S0/S1 requires the fixed entry-only grammar")
++        settings = entry_policy.settings()
++        if "entry_expression" in settings:
++            settings["entry_expression"] = EntryExpression.from_settings(settings["entry_expression"])
++        if PolicySpec(**settings) != entry_policy:
++            raise ValueError("noncanonical continuous strategy policy")
+     dates = tuple(item.session for item in schedule)
+     sessions = tuple(data.get("sessions", ()))
+     if (

@@ -1,0 +1,25 @@
+"""Only operator after independently authenticated grant and platform facts."""
+import json,sys,hashlib
+from pathlib import Path
+D=Path(__file__).resolve().parent; REPO=Path('[PRIVATE_WORKSPACE_PATH]')
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+def main(grant_path,runtime_path):
+    raw=(D/'step3-dev-lock.json').read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=PIN:raise ValueError('lock')
+    lock=json.loads(raw);package=D/'step3-dev-guarded-harness.zip';batch=D/'step3-dev-producer-only.zip';src=D/'src'
+    if hashlib.sha256(package.read_bytes()).hexdigest()!=lock['producer_package_sha256'] or hashlib.sha256(batch.read_bytes()).hexdigest()!=lock['data_sha256']:raise ValueError('archive')
+    import zipfile
+    if {p.name for p in src.iterdir()}!=set(lock['source_files']):raise ValueError('members')
+    with zipfile.ZipFile(package) as z:
+        for n,h in lock['source_files'].items():
+            f=src/n
+            if f.is_symlink() or not f.is_file() or hashlib.sha256(f.read_bytes()).hexdigest()!=h or f.read_bytes()!=z.read(n):raise ValueError('source')
+    grant=json.loads(Path(grant_path).read_bytes());runtime=json.loads(Path(runtime_path).read_bytes())
+    sys.path[:0]=[str(src),str(REPO)]
+    import dev_launch as l
+    l.check_lock(lock,PIN,grant,runtime);l.check_source(package,lock,src,REPO)
+    from core.price_volume_model import _openrouter_key
+    return l.run_approved(lock,PIN,grant,runtime,package,batch,REPO,Path(lock['output']),_openrouter_key())
+if __name__=='__main__':
+    try:main(*sys.argv[1:])
+    except Exception as exc:sys.exit(type(exc).__name__+' stopped; never retry')

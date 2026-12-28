@@ -1,0 +1,205 @@
+"""Private synthetic two-turn continuity proof, using native execution accounting."""
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from core import price_volume_research as native
+from core.price_volume_agents import content_hash
+
+from continuity_append import append_turn
+from continuity_evaluator import (
+    BASE_COST_SCENARIO,
+    STRESS_COST_SCENARIO,
+    PolicySpec,
+    evaluate_schedule,
+)
+
+P0 = PolicySpec()
+ALTERNATIVE = PolicySpec(entry_rule="ema_cross")
+
+
+def synthetic(*, future_gap=0.0):
+    sessions = tuple(pd.bdate_range("2000-01-03", periods=220).strftime("%Y-%m-%d"))
+    rows = []
+    for n, day in enumerate(sessions):
+        spy = 100 + n / 10
+        rows.append((day, "SPY", spy, spy + 0.5, spy - 0.5, spy, 10_000.0, True))
+        for ticker in ("AAA", "BBB", "CCC"):
+            o = c = 20.0
+            v = 1_000.0
+            custom_high = None
+            if ticker == "AAA":
+                if n == 199:
+                    c, v = 22.0, 1_500.0
+                elif 200 <= n <= 203:
+                    o = c = 22.2
+                elif n == 204:
+                    o, c = 22.2, 18.0
+                elif n >= 205:
+                    o = c = 18.5
+            if ticker == "BBB":
+                if 200 <= n <= 202:
+                    o = c = 21.8
+                elif n == 203:
+                    c, v = 22.5, 1_500.0
+                elif n >= 204:
+                    o, c = 22.1 + (future_gap if n == 204 else 0.0), 22.1
+            if ticker == "CCC":
+                if n == 195:
+                    custom_high = 23.0
+                if n == 204:
+                    c, v = 20.4, 1_500.0
+                elif n >= 205:
+                    o = c = 20.5
+            h, low = max(o, c) + 0.5, min(o, c) - 0.5
+            rows.append((day, ticker, o, custom_high or h, low, c, v, True))
+    return {
+        "sessions": sessions,
+        "bars": pd.DataFrame(rows, columns=("date", "ticker", "open", "high", "low", "close", "volume", "bar_valid")),
+        "membership": pd.DataFrame([
+            {"ticker": ticker, "effective_date": sessions[0], "member": 1}
+            for ticker in ("AAA", "BBB", "CCC")
+        ]),
+    }
+
+
+def prior_turn(data, scenario):
+    days = data["sessions"]
+    receipt = evaluate_schedule(
+        data, ((days[199], P0),), start=days[200], end=days[203], friction_scenario=scenario,
+    )
+    assert receipt["status"] == "complete"
+    return receipt
+
+
+def extend(data, receipt, **kwargs):
+    days = data["sessions"]
+    return append_turn(
+        data, receipt, **({"expected_parent_sha256": content_hash(receipt), "activation": days[204],
+                           "policy": ALTERNATIVE, "end": days[208]} | kwargs)
+    )
+
+
+def fill_key(row):
+    return (row["date"], row["ticker"], row["side"])
+
+
+@pytest.mark.parametrize("scenario", [BASE_COST_SCENARIO, STRESS_COST_SCENARIO])
+def test_contiguous_carries_open_position_and_old_close_intents(scenario):
+    data = synthetic()
+    days = data["sessions"]
+    previous = prior_turn(data, scenario)
+    assert [row["ticker"] for row in previous["open_positions"]] == ["AAA"]
+    assert previous["pending_intents"] == previous["continuity"][-1]["pending_intents"]
+    assert [row["ticker"] for row in previous["pending_intents"]["entries"]] == ["BBB"]
+    assert previous["pending_intents"]["entries"][0]["signal_date"] == days[203]
+    old_close_ema = evaluate_schedule(
+        data, ((days[199], P0), (days[203], ALTERNATIVE)),
+        start=days[200], end=days[203], friction_scenario=scenario,
+    )
+    assert not any(row["ticker"] == "BBB" for row in old_close_ema["pending_intents"]["entries"])
+    combined = extend(data, previous)
+    assert [fill_key(row) for row in combined["fills"]] == [
+        (days[200], "AAA", "BUY"),
+        (days[204], "BBB", "BUY"),
+        (days[205], "AAA", "SELL"),
+        (days[205], "CCC", "BUY"),
+    ]
+    trace = combined["continuity"]
+    assert trace[:4] == previous["continuity"]
+    assert trace[3]["policy"] == P0.settings()
+    assert trace[4]["policy"] == ALTERNATIVE.settings()
+    assert {position["ticker"] for position in trace[4]["valuation"]["positions"]} == {"AAA", "BBB"}
+    assert [row["ticker"] for row in trace[4]["pending_intents"]["entries"]] == ["CCC"]
+    assert trace[4]["pending_intents"]["exits"] == [{"ticker": "AAA", "reason": "prior_low_break"}]
+    assert trace[4]["valuation"]["positions"][0]["quantity"] == previous["open_positions"][0]["quantity"]
+    buys = [row for row in combined["fills"] if row["side"] == "BUY"]
+    sell = combined["fills"][2]
+    # Every cash transfer and marked holding reconcile; both closed trade friction legs apply.
+    for checkpoint in trace:
+        cash = 100_000 + sum(row["cash_delta"] for row in combined["fills"] if row["date"] <= checkpoint["date"])
+        marks = 0.0
+        for position in checkpoint["valuation"]["positions"]:
+            assert position["market_value"] == pytest.approx(position["quantity"] * position["last_mark"])
+            marks += position["market_value"]
+        assert cash == pytest.approx(checkpoint["valuation"]["cash"], abs=0.005)
+        assert cash + marks == pytest.approx(checkpoint["valuation"]["equity"], abs=0.005)
+    assert buys[0]["spread_cost_usd"] > 0 and buys[0]["market_impact_cost_usd"] > 0
+    assert sell["spread_cost_usd"] > 0 and sell["market_impact_cost_usd"] > 0
+    assert sell["quantity"] == buys[0]["quantity"]
+    gross_before_friction = sell["quantity"] * (sell["reference_price"] - buys[0]["reference_price"])
+    gross_after_friction = sell["cash_delta"] + buys[0]["cash_delta"]
+    assert gross_after_friction < gross_before_friction
+    paid = sum(row[field] for row in (buys[0], sell) for field in
+               ("spread_cost_usd", "market_impact_cost_usd", "commission_usd"))
+    assert gross_before_friction - gross_after_friction == pytest.approx(paid, abs=0.02)
+    assert combined["metrics"]["closed_trades"] == [{
+        "ticker": "AAA", "entry_date": days[200], "exit_date": days[205],
+        "exit_reason": "prior_low_break", "pnl": pytest.approx(gross_after_friction, abs=0.005),
+    }]
+
+
+@pytest.mark.parametrize("scenario", [BASE_COST_SCENARIO, STRESS_COST_SCENARIO])
+def test_fixed_schedule_matches_native_continuous_oracle(scenario):
+    data = synthetic()
+    days = data["sessions"]
+    actual = extend(data, prior_turn(data, scenario), policy=P0)
+    expected = native.evaluate_policy(
+        data, native.PolicySpec(), start=days[200], end=days[208], friction_scenario=scenario,
+    )
+    independent_fields = {key: value for key, value in actual.items() if key not in ("strategy_schedule", "continuity")}
+    assert independent_fields == expected
+    assert len(expected["fills"]) == 3  # No EMA-only entry.
+    assert sha256(Path(native.__file__).read_bytes()).hexdigest() == "3cdbac045787f5a47f1354cd26ac80d53fe926c49a1902da60854cdf7ec2ebb3"
+
+
+def test_future_mutation_does_not_rewrite_history_or_old_boundary_intent():
+    before, after = synthetic(), synthetic(future_gap=1.0)
+    previous = prior_turn(before, STRESS_COST_SCENARIO)
+    assert prior_turn(after, STRESS_COST_SCENARIO) == previous
+    normal, changed = extend(before, previous), extend(after, previous)
+    assert normal["continuity"][:4] == changed["continuity"][:4] == previous["continuity"]
+    assert normal["fills"][0] == changed["fills"][0] == previous["fills"][0]
+    assert fill_key(normal["fills"][1]) == fill_key(changed["fills"][1])
+    assert normal["fills"][1]["reference_price"] != changed["fills"][1]["reference_price"]
+    assert normal["metrics"]["total_return"] != changed["metrics"]["total_return"]
+
+
+@pytest.mark.parametrize("field", ["cash", "equity", "position_mark", "pending_intent"])
+def test_negative_falsified_previous_accounting_or_commitment(field):
+    data = synthetic()
+    previous = prior_turn(data, STRESS_COST_SCENARIO)
+    malformed = deepcopy(previous)
+    checkpoint = malformed["continuity"][-1]
+    if field in ("cash", "equity"):
+        checkpoint["valuation"][field] += 1000.0
+    elif field == "position_mark":
+        checkpoint["valuation"]["positions"][0]["last_mark"] += 10.0
+    else:
+        checkpoint["pending_intents"]["entries"] = []
+    with pytest.raises(ValueError, match="committed digest"):
+        extend(data, malformed, expected_parent_sha256=content_hash(previous))
+    with pytest.raises(ValueError, match="reconciliation failed"):
+        extend(data, malformed)
+
+
+def test_reject_retroactive_rule_and_changed_prior_market():
+    data = synthetic()
+    previous = prior_turn(data, STRESS_COST_SCENARIO)
+    with pytest.raises(ValueError, match="first unseen signal close"):
+        extend(data, previous, activation=data["sessions"][203])
+    mask = (data["bars"]["ticker"] == "AAA") & data["bars"]["date"].between(data["sessions"][200], data["sessions"][203])
+    data["bars"].loc[mask, "close"] = 22.4
+    with pytest.raises(ValueError, match="reconciliation failed"):
+        extend(data, previous)
+
+
+def test_invalid_schedule_cannot_backdate_or_repeat():
+    data = synthetic()
+    days = data["sessions"]
+    for invalid in (((days[200], P0),), ((days[199], P0), (days[199], ALTERNATIVE)),
+                    ((days[199], P0), (days[205], ALTERNATIVE))):
+        with pytest.raises(ValueError, match="schedule must begin"):
+            evaluate_schedule(data, invalid, start=days[200], end=days[203])

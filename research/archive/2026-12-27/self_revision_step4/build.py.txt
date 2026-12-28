@@ -1,0 +1,13 @@
+from pathlib import Path
+import sys,hashlib,json
+d=Path('stage')
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+from reflect import wire,canonical,sha
+old=json.load(open('../replay2/replay-lock.json'))
+a=old['approval']|dict(max_calls=1,total_usd='0.3854336')
+w=wire(a)
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+(d/'lock.json').write_bytes(canonical(lock))
+Path('inert.json').write_bytes(canonical(dict(owner_approved=False,owner_message_id=None,lock_sha256=sha(canonical(lock)))))
+Path('expected-only.json').write_bytes(canonical(old['runtime']))
+print(len(w),sha(canonical(lock)))

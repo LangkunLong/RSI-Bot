@@ -1,0 +1,110 @@
+"""Private retrospective development only. Inputs must be independently pinned causal prefixes."""
+from pathlib import Path
+import hashlib,json,math,os
+import continuous_entry_evaluator as e
+from continuous_helpers import Window,_evaluate,_check_carry,_window_metrics,_probe_metrics
+from entry_expression import EntryExpression
+from itertools import product
+CUTS=('2023-03-31','2023-06-30','2023-09-29','2023-12-29','2024-03-28','2024-06-28','2024-09-30','2024-12-31')
+START='2023-01-03';P0=e.PolicySpec();CASH=e.PolicySpec(entry_rule='cash')
+OFFER_SHA='bfab1ff59a4658d73b53cbe72b2bff02ee8d29782e363ee7f92feb2f5e49695a'
+def canon(x):return json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+def sha(b):return hashlib.sha256(b).hexdigest()
+def key(policy):return sha(canon(policy.settings()))
+def parse(settings,space):
+    if type(settings) is not dict:raise ValueError('policy')
+    q=dict(settings)
+    if 'entry_expression' in q:q['entry_expression']=EntryExpression.from_settings(q['entry_expression'])
+    p=e.PolicySpec(**q)
+    if p.settings()!=settings or p.exit_sessions!=10 or p.entry_rule not in ('breakout','expression') or (p.entry_rule=='expression' and space!='S1'):
+        raise ValueError('outside matched entry space')
+    return p
+def complete(rs):
+    if not all(row['status']=='complete' for row in rs.values()):raise RuntimeError('incomplete receipt: block comparison')
+def compare(ref,obs):
+    complete(ref);complete(obs)
+    for name in ref:
+        r,v=ref[name]['metrics'],obs[name]['metrics']
+        if r['initial_equity']!=v['initial_equity'] or not math.isfinite(r['initial_equity']):raise RuntimeError('mismatched same-state opening equity')
+        if any(type(z.get(k)) not in (int,float) or not math.isfinite(z[k]) for z in (r,v) for k in ('cagr','max_drawdown')):raise RuntimeError('null or nonfinite measured metric')
+    u=e.research_utility(ref,obs)
+    if not u['comparable'] or u['utility'] is None or not math.isfinite(u['utility']):raise RuntimeError('incomparable utility')
+    return u
+def choose(ref,incumbent,inc_metrics,offers,space,evaluate):
+    iu=compare(ref,inc_metrics);best=incumbent;best_u=iu['utility'];seen={key(incumbent),key(P0)};receipts=[]
+    if len(offers)!=8:raise ValueError('exact eight offers')
+    for offered in offers:
+        try:p=parse(offered,space)
+        except (ValueError,TypeError,KeyError):receipts.append(dict(policy=offered,status='invalid'));continue
+        k=key(p)
+        if k in seen:receipts.append(dict(policy=offered,status='duplicate'));continue
+        seen.add(k)
+        measured=evaluate(p);u=compare(ref,measured)
+        receipts.append(dict(policy=offered,status='evaluated',metrics=measured,utility=u))
+        # Incumbent wins an exact tie; among strictly higher tied candidates, ascending canonical policy hash.
+        if u['utility']>best_u or (u['utility']==best_u and best_u>iu['utility'] and k<key(best)):
+            best,best_u=p,u['utility']
+    return best,dict(incumbent=incumbent.settings(),incumbent_metrics=inc_metrics,incumbent_utility=iu,p0_metrics=ref,offers=receipts,selected=best.settings(),selected_utility=best_u)
+def run(prefix_plan,expected_plan_sha,offers_path,output):
+    raw=Path(prefix_plan).read_bytes()
+    if sha(raw)!=expected_plan_sha:raise ValueError('external prefix plan')
+    plan=json.loads(raw)
+    if not (plan['schema']=='continuous-development-prefix-plan-v1'):raise RuntimeError("causal plan or receipt binding")
+    items=plan['prefixes']
+    if not (tuple(x['cutoff'] for x in items)==CUTS):raise RuntimeError("causal plan or receipt binding")
+    offerraw=Path(offers_path).read_bytes()
+    if not (sha(offerraw)==OFFER_SHA):raise RuntimeError("causal plan or receipt binding")
+    offer_plan=json.loads(offerraw)
+    if not ([r['cutoff'] for r in offer_plan['rows']]==list(CUTS[:-1])):raise RuntimeError("causal plan or receipt binding")
+    out=Path(output);out.mkdir(mode=0o700)
+    schedules={space:[e.PolicyActivation(START,P0)] for space in ('S0','S1')};prior={};controls={};prior_digest=None;prev_end=None
+    for i,registration in enumerate(items):
+        end=registration['cutoff'];root=Path(registration['data_root'])
+        if not (sha((root/'bundle_manifest.json').read_bytes())==registration['manifest_sha256']):raise RuntimeError("causal plan or receipt binding")
+        data=e.load_existing_data(root);sessions=data['sessions']
+        if not (sessions[-1]==end and data['metadata']['data_cutoff']==end):raise RuntimeError("causal plan or receipt binding")
+        if not (data['metadata']['universe_selection']=='full_period_coverage'):raise RuntimeError("causal plan or receipt binding")
+        if prior_digest is not None and not (e.research_prefix_digest(data,prev_end)==prior_digest):raise RuntimeError("prior prefix mutation")
+        if not (e.research_prefix_digest(data,end)==registration['prefix_sha256']):raise RuntimeError("causal plan or receipt binding")
+        first=START if i==0 else sessions[sessions.index(prev_end)+1]
+        window=Window(tuple(day for day in sessions if first<=day<=end),registration['prefix_sha256'])
+        boundary=i!=7
+        report=dict(cutoff=end,first=first,arms={})
+        for space,schedule in schedules.items():
+            if not (schedule[-1].session==first):raise RuntimeError("causal plan or receipt binding")
+            actual=_evaluate(data,tuple(schedule),START,end,boundary);complete(actual)
+            if i:_check_carry(prior[space],actual,prev_end,first)
+            metrics=_window_metrics(actual,window)
+            report['arms'][space]=dict(factual=actual,quarter=metrics,active=schedule[-1].policy.settings())
+            if boundary:
+                def sidecar(policy):
+                    edited=(*schedule[:-1],e.PolicyActivation(first,policy))
+                    results=_evaluate(data,edited,START,end,True);complete(results)
+                    if i:_check_carry(prior[space],results,prev_end,first)
+                    # The first open/close valuation cannot depend on the activation at this close.
+                    for name in actual:
+                        if not (next(x for x in results[name]['daily_equity'] if x['date']==first)==next(x for x in actual[name]['daily_equity'] if x['date']==first)):raise RuntimeError("causal plan or receipt binding")
+                    return _window_metrics(results,window)
+                p0=sidecar(P0)
+                next_policy,decision=choose(p0,schedule[-1].policy,metrics,offer_plan['rows'][i]['offers'][space],space,sidecar)
+                report['arms'][space]['decision']=decision
+                # Never carry a sidecar ledger: only next policy setting.
+                report['arms'][space]['next_policy']=next_policy.settings()
+            prior[space]=actual
+        for label,policy in [('global_p0',P0),('global_cash',CASH)]:
+            result={scenario.scenario_id:e.evaluate_policy_schedule(data,(e.PolicyActivation(START,policy),),start=START,end=end,boundary=boundary,opening_policy=policy,friction_scenario=scenario) for scenario in (e.BASE_COST_SCENARIO,e.STRESS_COST_SCENARIO)}
+            complete(result)
+            if i:_check_carry(controls[label],result,prev_end,first)
+            controls[label]=result;report[label]=dict(factual=result,quarter=_window_metrics(result,window))
+        # Persist actual receipt and selection before opening any next prefix.
+        with (out/f'quarter-{end}.json').open('xb') as f:f.write(canon(report));f.flush();os.fsync(f.fileno())
+        if boundary:
+            # Next activation date derived exclusively from separately frozen prefix calendar metadata.
+            next_start=items[i+1]['first_session']
+            for space in schedules:
+                nxt=report['arms'][space]['next_policy'];schedules[space].append(e.PolicyActivation(next_start,parse(nxt,space)))
+        prev_end=end;prior_digest=registration['prefix_sha256']
+    return out
+if __name__=='__main__':
+    import sys
+    run(*sys.argv[1:])

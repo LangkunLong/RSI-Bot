@@ -1,0 +1,81 @@
+from copy import deepcopy
+from itertools import product
+import pytest
+import current_entry_evaluator as base
+import continuous_entry_evaluator as e
+from entry_expression import Atom,EntryExpression,allowed_atoms
+from fixture import synthetic
+SCENARIOS=(e.BASE_COST_SCENARIO,e.STRESS_COST_SCENARIO)
+RULE=EntryExpression((Atom("floor_distance",5,"<=",-.01),Atom("close_location",None,">=",.5)))
+def prefix(data,end):
+    d=deepcopy(data);days=d["sessions"][:end+1];d["sessions"]=days;d["bars"]=d["bars"].loc[d["bars"]["date"]<=days[-1]].copy();d["membership"]=d["membership"].loc[d["membership"]["effective_date"]<=days[-1]].copy()
+    d["metadata"]={"data_cutoff":days[-1],"non_tradable_reference_symbols":("IWM","QQQ","SPY")}
+    return d
+def sched(mod,d,acts,end,scenario,boundary=True):
+    days=d["sessions"]
+    return mod.evaluate_policy_schedule(prefix(d,end),tuple(mod.PolicyActivation(days[i],p) for i,p in acts),start=days[200],end=days[end],boundary=boundary,friction_scenario=scenario)
+def keys(r):return [(x["date"],x["ticker"],x["side"]) for x in r["fills"]]
+@pytest.mark.parametrize("scenario",SCENARIOS)
+def test_legacy_all_30_parity(scenario):
+    d=synthetic()
+    for l,v in product((10,20,30,40,50,60),(1.,1.25,1.5,1.75,2.)):
+        for end in range(200,219):
+            x=sched(base,d,[(200,base.PolicySpec(l,v,10))],end,scenario)
+            y=sched(e,d,[(200,e.PolicySpec(l,v,10))],end,scenario)
+            assert x==y # full receipt incl all daily equity, final cash/positions, fills, fees and intents
+    assert sched(base,d,[(200,base.PolicySpec()),(204,base.PolicySpec(30,1.25,10))],218,scenario)==sched(e,d,[(200,e.PolicySpec()),(204,e.PolicySpec(30,1.25,10))],218,scenario)
+@pytest.mark.parametrize("scenario",SCENARIOS)
+def test_fixed_expression_and_cash_parity(scenario):
+    d=synthetic(); days=d["sessions"]
+    for pol in (e.PolicySpec(entry_rule="expression",entry_expression=RULE),e.PolicySpec(entry_rule="cash")):
+        before=base.evaluate_policy(prefix(d,218),base.PolicySpec(**({**pol.settings(),"entry_expression":RULE} if pol.entry_expression else pol.settings())),start=days[200],end=days[218],friction_scenario=scenario)
+        after=sched(e,d,[(200,pol)],218,scenario,boundary=False)
+        for k in before:
+            if k!="pending_intents":assert before[k]==after[k],k
+        if pol.entry_rule=="cash":assert after["fills"]==[] and after["metrics"]["total_return"]==0
+        else:assert any(t=="NEW" and side=="BUY" for _,t,side in keys(after))
+@pytest.mark.parametrize("scenario",SCENARIOS)
+def test_mixed_boundaries_and_conservation(scenario):
+    d=synthetic();days=d["sessions"];legacy=e.PolicySpec();expr=e.PolicySpec(entry_rule="expression",entry_expression=RULE);cash=e.PolicySpec(entry_rule="cash")
+    prior=sched(e,d,[(200,legacy)],203,scenario)
+    assert prior["status"]=="complete"
+    assert [x["ticker"] for x in prior["pending_intents"]["entries"]]==["OLD"]
+    boundary=sched(e,d,[(200,legacy),(204,expr)],204,scenario)
+    assert (days[204],"OLD","BUY") in keys(boundary)
+    assert [x["ticker"] for x in boundary["pending_intents"]["entries"]]==["NEW"]
+    assert boundary["continuity"]["fill_intents"][0]["policy"]==legacy.settings()
+    cashday=sched(e,d,[(200,legacy),(204,expr),(205,cash)],205,scenario)
+    assert (days[205],"NEW","BUY") in keys(cashday)
+    for l,v in product((10,20,30,40,50,60),(1.,1.25,1.5,1.75,2.)):
+        control=sched(e,d,[(200,legacy),(204,e.PolicySpec(l,v,10))],205,scenario)
+        assert (days[205],"NEW","BUY") not in keys(control)
+    assert cashday["continuity"]["fill_intents"][-1]["policy"]==expr.settings()
+    assert cashday["pending_intents"]["entries"]==[] and {x["ticker"] for x in cashday["open_positions"]}=={"OLD","NEW"}
+    end=sched(e,d,[(200,legacy),(204,expr),(205,cash),(217,legacy)],218,scenario)
+    assert (days[216],"OLD","SELL") in keys(end)
+    assert any(x["ticker"]=="NEW" and x["pnl"]>0 for x in end["metrics"]["closed_trades"])
+    assert end["fills"][:len(cashday["fills"])]==cashday["fills"]
+    assert end["daily_equity"][:len(cashday["daily_equity"])]==cashday["daily_equity"]
+    for j in (203,204,205,216,218):
+        active=[(i,p) for i,p in [(200,legacy),(204,expr),(205,cash),(217,legacy)] if i<=j]
+        r=sched(e,d,active,j,scenario);val=r["last_valuation"]
+        assert val["cash"]==pytest.approx(100000+sum(x["cash_delta"] for x in r["fills"]),abs=.015)
+        assert val["equity"]==pytest.approx(val["cash"]+sum(x["market_value"] for x in val["positions"]),abs=.005)
+    assert end==sched(e,d,[(200,legacy),(204,expr),(205,cash),(217,legacy)],218,scenario) # deterministic replay
+    altered=synthetic(future_gap=3)
+    assert sched(e,d,[(200,legacy),(204,expr)],204,scenario)==sched(e,altered,[(200,legacy),(204,expr)],204,scenario)
+    assert sched(e,altered,[(200,legacy),(204,expr),(205,cash)],205,scenario)["fills"]!=cashday["fills"]
+@pytest.mark.parametrize("scenario",SCENARIOS)
+def test_fail_closed(scenario):
+    d=synthetic();days=d["sessions"];legacy=e.PolicySpec();expr=e.PolicySpec(entry_rule="expression",entry_expression=RULE);cash=e.PolicySpec(entry_rule="cash")
+    for acts in ([(200,legacy),(204,expr),(204,cash)],[(200,legacy),(205,cash),(204,expr)],[(200,e.PolicySpec(exit_sessions=5))],[(200,e.PolicySpec(entry_rule="ema_cross"))]):
+        with pytest.raises(ValueError):sched(e,d,acts,218,scenario)
+    missing=deepcopy(d);missing["bars"]=missing["bars"].loc[~((missing["bars"]["ticker"]=="OLD")&(missing["bars"]["date"]==days[205]))].copy()
+    a=sched(base,missing,[(200,base.PolicySpec())],205,scenario);b=sched(e,missing,[(200,legacy)],205,scenario)
+    assert a==b and b["status"]=="incomplete"
+    identity=deepcopy(d);identity["identity_map"]=[{"canonical_ticker":"OLD","provider_symbol":"OLD","identity_asof":days[204],"admitted_start":days[0],"admitted_end":days[204]}]
+    old=sched(base,identity,[(200,base.PolicySpec())],205,scenario);new=sched(e,identity,[(200,legacy)],205,scenario)
+    assert old==new and new["status"]=="incomplete" and new["incomplete_reason"]=="held_identity_event"
+    dup=deepcopy(d);dup["bars"]=__import__("pandas").concat([dup["bars"],dup["bars"].iloc[[0]]],ignore_index=True)
+    with pytest.raises(ValueError):sched(e,dup,[(200,legacy)],218,scenario)
+    with pytest.raises(ValueError):e.evaluate_policy_schedule(d,(e.PolicyActivation(days[200],legacy),),start=days[200],end=days[204],boundary=True,friction_scenario=scenario)

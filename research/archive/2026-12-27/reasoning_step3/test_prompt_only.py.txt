@@ -1,0 +1,61 @@
+"""Development-only scripted fixture controls; no model calls or target data."""
+import importlib.util,json, pathlib, os, unittest
+import producer as p
+import native_transport as b
+from test_wire import fixture,reply
+D=pathlib.Path(__file__).resolve().parent
+A=pathlib.Path(os.environ['STEP3_A'])
+B=pathlib.Path(os.environ['STEP3_B'])
+SPEC=importlib.util.spec_from_file_location('baseline_native_transport', A/'native_transport.py')
+a=importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(a)
+INSTRUCTION=(D/'B-instruction.txt').read_text().strip()
+APPROVAL=dict(model='moonshotai/kimi-k3.1-pro',model_snapshot='moonshotai/kimi-k3.1-pro-20261023',endpoint='kt/mxfp4',provider_name='KT',input_tokens_per_call=1048576,output_tokens_per_call=2048,input_usd_per_million='0.35',output_usd_per_million='9')
+
+class PromptOnly(unittest.TestCase):
+    def test_only_source_difference(self):
+        self.assertEqual(set(x.name for x in A.iterdir()),set(x.name for x in B.iterdir()))
+        for x in A.iterdir():
+            other=B/x.name
+            if x.name=='native_transport.py':
+                self.assertEqual(other.read_bytes(),x.read_bytes().replace(b'Never emit explanations or extra fields.',b'Never emit explanations or extra fields. '+INSTRUCTION.encode()))
+            else: self.assertEqual(x.read_bytes(),other.read_bytes())
+    def test_exact_wire_difference_and_feedback(self):
+        def collect(space,transport):
+            wire=[]; packets=[]
+            def cb(packet):
+                packets.append(packet)
+                req=json.loads(transport.request_bytes(packet,APPROVAL))
+                self.assertEqual(req['messages'][1]['content'],packet)
+                wire.append(req)
+                return reply(packet)
+            rec=fixture()
+            row=p.episode(rec,rec['sha256'],space,'kimi',cb)
+            self.assertEqual([e['receipt']['status'] for e in row['events']],['evaluated','committed'])
+            self.assertEqual(row['events'][0]['receipt']['key'],row['chosen'])
+            q0,q1=map(json.loads,packets)
+            self.assertEqual(q0['data'],q1['data'])
+            self.assertEqual(len(q0['data']['sessions']),219)
+            self.assertEqual(p.canonical(q1['own_events']),p.canonical(row['events'][:1]))
+            self.assertEqual(q0['remaining_calls'],9);self.assertEqual(q1['remaining_calls'],8)
+            self.assertEqual(q0['remaining_probes'],8);self.assertEqual(q1['remaining_probes'],7)
+            return row,wire
+        for s in ('S0','S1'):
+            rowA,reqA=collect(s,a); rowB,reqB=collect(s,b)
+            self.assertEqual(p.canonical(rowA),p.canonical(rowB))
+            self.assertEqual(len(reqA),2)
+            for x,y in zip(reqA,reqB):
+                self.assertEqual(y['messages'][0]['content'],x['messages'][0]['content']+' '+INSTRUCTION)
+                y['messages'][0]['content']=x['messages'][0]['content']
+                self.assertEqual(p.canonical(x),p.canonical(y))
+            self.assertEqual('entry_expression' in json.loads(rowB['chosen']),s=='S1')
+    def test_optional_abstention_unchanged(self):
+        for space in ('S0','S1'):
+            for chosen in (p.INCUMBENT,p.CASH):
+                rec=fixture()
+                def cb(packet):
+                    q=json.loads(packet)
+                    rid=next(i for i,v in q['available'].items() if v['policy']==chosen.settings())
+                    return json.dumps(dict(action='commit',key=rid,claims_superior=False))
+                row=p.episode(rec,rec['sha256'],space,'kimi',cb)
+                self.assertEqual((row['attempts'],row['calls'],row['fallback'],row['claims_superior']),(0,1,False,False))
+                self.assertEqual(row['chosen'],p.key(chosen))

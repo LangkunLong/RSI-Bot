@@ -1,0 +1,74 @@
+"""Generate a separate offline continuity evaluator from pinned source bytes."""
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+SOURCE_SHA = {
+    "price_volume_research.py": "3cdbac045787f5a47f1354cd26ac80d53fe926c49a1902da60854cdf7ec2ebb3",
+    "backtest_fills.py": "cd8cb77c8b15e3e734af4d1dc64f817392109276441228afd7ae734ccc0deff7",
+}
+
+
+def splice(source, before, after):
+    if source.count(before) != 1:
+        raise ValueError("unexpected frozen structure")
+    return source.replace(before, after, 1)
+
+
+def build(trusted):
+    pieces = {name: (trusted / "core" / name).read_bytes() for name in SOURCE_SHA}
+    if {name: sha256(data).hexdigest() for name, data in pieces.items()} != SOURCE_SHA:
+        raise ValueError("wrong trusted evaluator source identity")
+    s = pieces["price_volume_research.py"].decode("utf-8")
+    s = splice(s, 'def evaluate_policy(\n    data: dict[str, Any],\n    policy: PolicySpec,',
+               'def evaluate_schedule(\n    data: dict[str, Any],\n    schedule: tuple[tuple[str, PolicySpec], ...],')
+    s = splice(s, '    """Run the fixed causal strategy over one panel under one cost scenario."""\n'
+               '    if not isinstance(policy, PolicySpec):\n'
+               '        raise ValueError("policy must be a PolicySpec")\n',
+               '    """Private continuous research replay with a frozen close-only policy schedule."""\n')
+    s = splice(s, '    first_index, final_index = session_index[start_date], session_index[end_date]\n',
+               '    first_index, final_index = session_index[start_date], session_index[end_date]\n'
+               '    if (\n'
+               '        first_index == 0 or type(schedule) is not tuple or not schedule\n'
+               '        or any(type(item) is not tuple or len(item) != 2\n'
+               '               or type(item[0]) is not str or type(item[1]) is not PolicySpec for item in schedule)\n'
+               '    ):\n'
+               '        raise ValueError("require a frozen close-only policy schedule with prior-close warmup")\n'
+               '    starts = tuple(day for day, _ in schedule)\n'
+               '    if (\n'
+               '        starts[0] != sessions[first_index - 1]\n'
+               '        or any(day not in session_index or day > end_date for day in starts)\n'
+               '        or any(left >= right for left, right in zip(starts, starts[1:], strict=False))\n'
+               '    ):\n'
+               '        raise ValueError("schedule must begin on the pre-panel close and advance through declared closes")\n'
+               '    def active_policy(day):\n'
+               '        return next(rule for activation, rule in reversed(schedule) if activation <= day)\n'
+               '    policy = active_policy(sessions[first_index - 1])\n'
+               '    continuity = []\n')
+    s = splice(s, '    def result_base() -> dict[str, Any]:\n        return {\n            "policy": policy.settings(),\n',
+               '    def pending_snapshot():\n'
+               '        return {"exits": [{"ticker": ticker, "reason": why} for ticker, why in sorted(pending_exits.items())],\n'
+               '                "entries": [dict(entry) for entry in pending_entries]}\n\n'
+               '    def result_base() -> dict[str, Any]:\n'
+               '        return {\n'
+               '            "policy": schedule[0][1].settings(),\n'
+               '            "strategy_schedule": [{"signal_close": day, "policy": rule.settings()} for day, rule in schedule],\n'
+               '            "continuity": continuity,\n')
+    s = splice(s, '        if day_index == final_index:\n            continue\n        regime_days = ',
+               '        # Account marks and next-open fills use previous intent; the rule changes only here.\n'
+               '        policy = active_policy(day)\n'
+               '        regime_days = ')
+    s = splice(s, '        )[:entry_slots]\n\n    final_equity = ',
+               '        )[:entry_slots]\n'
+               '        continuity.append({"date": day, "policy": policy.settings(),\n'
+               '                           "valuation": last_valuation, "pending_intents": pending_snapshot()})\n\n'
+               '    final_equity = ')
+    s = splice(s, '            "pending_intents": {"exits": [], "entries": []},\n',
+               '            "pending_intents": pending_snapshot(),\n')
+    output = Path(__file__).with_name("continuity_evaluator.py")
+    with output.open("x", encoding="utf-8", newline="\n") as handle:
+        handle.write(s)
+
+
+if __name__ == "__main__":
+    build(Path(sys.argv[1]))

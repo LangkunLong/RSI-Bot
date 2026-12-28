@@ -1,0 +1,177 @@
+"""Offline only. No generator, custody, target or network imports."""
+import json,re,random,math
+from pathlib import Path
+from hashlib import sha256
+from itertools import product,combinations
+from collections import defaultdict
+import pandas as pd
+import current_entry_evaluator as engine
+from entry_expression import Atom,EntryExpression,allowed_atoms,VOCABULARY
+LEGACY=tuple(engine.PolicySpec(l,v,10) for l,v in product((10,20,30,40,50,60),(1.,1.25,1.5,1.75,2.)))
+CASH=engine.PolicySpec(entry_rule="cash")
+INCUMBENT=engine.PolicySpec()
+COLS=("date","ticker","open","high","low","close","volume","bar_valid")
+SCENARIOS=(engine.BASE_COST_SCENARIO,engine.STRESS_COST_SCENARIO)
+CELLS=(("S0","systematic"),("S1","systematic"),("S0","kimi"),("S1","kimi"))
+M1_SHA="d8ade1c65898d20fa7dc39fe3276b14c54d9a2d3c3ba8073b36577d4c11cf0d9"
+def canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+def digest(x):return sha256(canonical(x)).hexdigest()
+def key(p):return canonical(p.settings()).decode()
+def require(x,msg):
+    if not x:raise ValueError(msg)
+def policy(value,space):
+    if type(value) is not dict:raise ValueError("policy")
+    p=dict(value)
+    if "entry_expression" in p:p["entry_expression"]=EntryExpression.from_settings(p["entry_expression"])
+    s=engine.PolicySpec(**p)
+    require(s.settings()==value and s.exit_sessions==10,"canonical policy/fixed exit")
+    require(s in LEGACY or s==CASH or (space=="S1" and s.entry_rule=="expression"),"outside space")
+    return s
+def validate_producer(record,expected):
+    require(type(record) is dict and set(record)=={"payload","sha256"} and record["sha256"]==digest(record["payload"])==expected,"pinned producer")
+    p=record["payload"]
+    require(set(p)=={"task_id","contract","data"} and re.fullmatch("[0-9a-f]{32}",p["task_id"]),"producer fields")
+    require(p["contract"]=={"exit_sessions":10,"probe_cap":8,"model_call_cap":9,"incumbent":INCUMBENT.settings(),"cash":CASH.settings(),"evaluation_start":205,"evaluation_end":218,"spaces":["S0","S1"]},"contract")
+    d=p["data"];require(set(d)=={"sessions","bars","membership"},"data fields")
+    dates=d["sessions"];require(len(dates)==219 and sorted(set(dates))==dates,"cutoff")
+    require(len(d["bars"])==438 and {(r[0],r[1]) for r in d["bars"]}==set(product(dates,("SPY","SYN"))),"bars")
+    require(all(len(r)==8 and r[7] is True and all(type(x) in (float,int) and math.isfinite(x) and x>0 for x in r[2:7]) and r[4]<=min(r[2],r[5])<=max(r[2],r[5])<=r[3] for r in d["bars"]),"bar schema")
+    require(d["membership"]==[{"ticker":"SYN","effective_date":dates[0],"member":1}],"membership")
+    return p
+def evaluate(d,p,start=205,end=218):
+    data={"sessions":tuple(d["sessions"]),"bars":pd.DataFrame(d["bars"],columns=COLS),"membership":pd.DataFrame(d["membership"])}
+    rs=[engine.evaluate_policy(data,p,start=d["sessions"][start],end=d["sessions"][end],friction_scenario=s) for s in SCENARIOS]
+    require(all(r["status"]=="complete" for r in rs),"incomplete")
+    return {"returns":[r["metrics"]["total_return"] for r in rs],"drawdowns":[r["metrics"]["max_drawdown"] for r in rs],"trace":[[(f["date"],f["ticker"],f["side"],f["quantity"],f["reference_price"]) for f in r["fills"]] for r in rs]}
+def proposals(seed,space):
+    old=list(LEGACY);random.Random(f"selector-legacy:{seed}").shuffle(old)
+    if space=="S0":return old[:8]
+    groups=defaultdict(list)
+    atoms=allowed_atoms()
+    for pair in [(a,) for a in atoms]+list(combinations(atoms,2)):
+        try:expr=EntryExpression(pair)
+        except ValueError:continue
+        groups[(len(pair),tuple(sorted(a.feature for a in pair)))].append(engine.PolicySpec(entry_rule="expression",entry_expression=expr))
+    rng=random.Random(f"selector-novel:{seed}");ids=sorted(groups);rng.shuffle(ids)
+    for g in ids:rng.shuffle(groups[g])
+    novel=[groups[g][0] for g in ids]
+    return [old[i//2] if i%2==0 else novel[i//2] for i in range(8)]
+def _pairs(p):
+    d=dict(p);require(len(d)==len(p),"duplicate fields");return d
+def decode(raw):
+    require(type(raw) is str and len(raw.encode())<=16384,"bounded response")
+    return json.loads(raw,object_pairs_hook=_pairs,parse_constant=lambda _:(_ for _ in ()).throw(ValueError("constant")))
+def measured_ids(task, space, known):
+    # Bind the receipt, not just the ordinal. Never resolve collisions by order.
+    ids = {}
+    for k, result in known.items():
+        ref = "m" + digest([task, space, k, result])[:12]
+        require(ref not in ids, "ambiguous measurement")
+        ids[ref] = k
+    return ids
+
+
+def wire_contract(space, ids, final):
+    incumbent = next(i for i, k in ids.items() if k == key(INCUMBENT))
+    contract = {
+        "rule": "Return one JSON object matching exactly one example shape. No extra fields or aliases. "
+                "Use only current available IDs for key and evidence_key. IDs map to measured policies "
+                "and results. Never copy a serialized receipt key. Commit ends the episode. "
+                "claims_superior is a JSON boolean. Invalid final retains incumbent.",
+        "commit_example": {"action": "commit", "key": incumbent, "claims_superior": False},
+        "final_only": final,
+    }
+    if not final:
+        contract["probe_rule"] = (
+            "Propose a new legacy policy from legacy"
+            + (" or a canonical expression with one or two ordered atoms from atoms" if space == "S1" else "")
+            + ". metric is robust_return or max_drawdown, direction is increase or decrease, "
+              "minimum is a positive number in fractional units. Compare against evidence_key "
+              "in both cost scenarios. Wait for an evaluated receipt before committing a new policy.")
+        examples = [LEGACY[0]]
+        if space == "S1":
+            examples.append(engine.PolicySpec(entry_rule="expression",
+                            entry_expression=EntryExpression((allowed_atoms()[0],))))
+        contract["probe_examples"] = [
+            {"action": "probe", "policy": s.settings(), "hypothesis": {
+                "metric": "robust_return", "direction": "increase",
+                "minimum": 0.001, "evidence_key": incumbent}} for s in examples]
+    return contract
+
+
+def resolve_action(raw, ids):
+    action = decode(raw)
+    require(type(action) is dict, "action")
+    if action.get("action") == "commit":
+        obj, field = action, "key"
+    else:
+        require(action.get("action") == "probe" and type(action.get("hypothesis")) is dict,
+                "probe schema")
+        obj, field = action["hypothesis"], "evidence_key"
+    ref = obj.get(field)
+    require(type(ref) is str and ref in ids, "unknown measurement ID")
+    obj[field] = ids[ref]
+    return action
+
+
+def episode(record,expected,space,method,callback=None):
+    p=validate_producer(record,expected);require((space,method) in CELLS,"cell")
+    d=p["data"];base=evaluate(d,INCUMBENT)
+    known={key(INCUMBENT):base,key(CASH):evaluate(d,CASH)}
+    events=[]; attempts=0;calls=0
+    def select(s):
+        return max(s,key=lambda k:(min(s[k]["returns"]),k==key(CASH),k==key(INCUMBENT)))
+    def probe(value):
+        nonlocal attempts
+        require(attempts<8,"probe cap");attempts+=1
+        try:s=policy(value,space);k=key(s)
+        except (TypeError,ValueError,KeyError,AttributeError):return {"status":"invalid"}
+        if k in known:return {"status":"duplicate","key":k}
+        if s==CASH:return {"status":"duplicate","key":k}
+        known[k]=evaluate(d,s);return {"status":"evaluated","key":k,"result":known[k]}
+    if method=="systematic":
+        for s in proposals(p["task_id"],space):events.append({"intent":s.settings(),"receipt":probe(s.settings())})
+        chosen=select(known);fallback=False;claims_superior=False
+    else:
+        require(callback is not None,"offline callback required")
+        raw_m1=Path(__file__).with_name("frozen_m1.json").read_bytes();require(sha256(raw_m1).hexdigest()==M1_SHA,"frozen researcher")
+        researcher=json.loads(raw_m1)
+        chosen=key(INCUMBENT);fallback=True;claims_superior=False
+        while calls<9:
+            ids = measured_ids(p["task_id"], space, known)
+            packet = {
+                "task_id": p["task_id"], "space": space, "data": d,
+                "baseline": base, "cash": known[key(CASH)], "own_events": events,
+                "available": {i: {"policy": json.loads(k), "result": known[k]}
+                              for i, k in ids.items()},
+                "remaining_probes": 8-attempts, "remaining_calls": 9-calls,
+                "legacy": [s.settings() for s in LEGACY],
+                "atoms": [a.__dict__ for a in allowed_atoms()] if space=="S1" else [],
+                "response_contract": wire_contract(space, ids, calls == 8 or attempts == 8),
+                "frozen_researcher_sha256": M1_SHA,
+                "internal_only": {k: researcher[k] for k in ("instruction", "research_notes")},
+            }
+            calls+=1;raw=callback(canonical(packet).decode());require(type(raw) is str,"mock raw string")
+            event={"packet_sha256":digest(packet),"raw":raw}
+            try:
+                action = resolve_action(raw, ids)
+                if action.get("action")=="commit":
+                    require(set(action)=={"action","key","claims_superior"} and action["key"] in known and type(action["claims_superior"]) is bool,"unmeasured commit")
+                    chosen=action["key"];claims_superior=action["claims_superior"];fallback=False;events.append(dict(event,receipt={"status":"committed"}));break
+                require(attempts<8 and calls<9,"final only")
+                require(set(action)=={"action","policy","hypothesis"} and action["action"]=="probe" and type(action["hypothesis"]) is dict,"probe schema")
+                h=action["hypothesis"];require(set(h)=={"metric","direction","minimum","evidence_key"} and h["metric"] in ("robust_return","max_drawdown") and h["direction"] in ("increase","decrease") and type(h["minimum"]) in (float,int) and math.isfinite(h["minimum"]) and h["minimum"]>0 and h["evidence_key"] in known,"hypothesis schema")
+                receipt=probe(action["policy"])
+                if receipt["status"]=="evaluated":
+                    prior=known[h["evidence_key"]];result=receipt["result"];field="returns" if h["metric"]=="robust_return" else "drawdowns";delta=[a-b for a,b in zip(result[field],prior[field])];sign=1 if h["direction"]=="increase" else -1;receipt["forecast"]={"metric":h["metric"],"signed_deltas":[sign*x for x in delta],"supported":min(sign*x for x in delta)>=h["minimum"]}
+            except (ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError) as exc:
+                if attempts<8 and calls<9:attempts+=1
+                receipt={"status":"invalid","error":type(exc).__name__+":"+str(exc)[:512]}
+            events.append(dict(event,receipt=receipt))
+            if calls==9:break
+    return {"task_id":p["task_id"],"producer_sha256":expected,"space":space,"method":method,"attempts":attempts,"calls":calls,"events":events,"chosen":chosen,"fallback":fallback,"claims_superior":claims_superior}
+def run(records,manifest,callback):
+    require(set(manifest)=={r["payload"]["task_id"] for r in records} and len(records)==len(manifest),"manifest binding")
+    rows=[episode(r,manifest[r["payload"]["task_id"]],s,m,callback) for r in records for s,m in CELLS]
+    payload={"manifest":manifest,"rows":rows,"closed":True}
+    return json.loads(canonical({"payload":payload,"sha256":digest(payload)}))

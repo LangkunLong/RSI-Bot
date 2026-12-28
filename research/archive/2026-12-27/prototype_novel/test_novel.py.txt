@@ -1,0 +1,286 @@
+"""Capability-only fixtures. All dates and OHLCV are synthetic."""
+
+from copy import deepcopy
+from hashlib import sha256
+from itertools import product
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from core import price_volume_research as native
+from core.price_volume_agents import content_hash
+from entry_expression import Atom, EntryExpression, allowed_atoms
+from novel_append import append_turn
+from novel_evaluator import BASE_COST_SCENARIO, STRESS_COST_SCENARIO, PolicySpec, evaluate_schedule
+
+P0 = PolicySpec()
+EMA = PolicySpec(entry_rule="ema_cross")
+CASH = PolicySpec(entry_rule="cash")
+SIGNAL = EntryExpression((
+    Atom("floor_distance", 5, "<=", -0.01),
+    Atom("close_location", None, ">=", 0.5),
+))
+NOVEL = PolicySpec(entry_rule="expression", entry_expression=SIGNAL)
+SCENARIOS = BASE_COST_SCENARIO, STRESS_COST_SCENARIO
+
+
+def bar(o=100.0, h=102.0, low=98.0, c=101.0, v=1000.0):
+    return dict(zip(("open", "high", "low", "close", "volume", "bar_valid"), (o, h, low, c, v, True), strict=True))
+
+
+def synthetic(*, sweep=True, close_location=True, future_gap=0.0, no_edge=False, signal_volume=1000.0):
+    days = tuple(pd.bdate_range("2000-01-03", periods=220).strftime("%Y-%m-%d"))
+    rows = []
+    for i, day in enumerate(days):
+        spy = 100.0 + i / 10.0
+        rows.append((day, "SPY", spy, spy + 0.5, spy - 0.5, spy, 10000.0, True))
+        # Novel entry needs both a floor sweep and a high close in the day's range.
+        if 200 <= i <= 203:
+            c = 94.0 + (i - 200)
+            o, high, low, v = c, c + 1.0, c - 1.0, 1000.0
+        elif i == 204:
+            c = 97.5 if close_location else 94.0
+            o, high, low, v = 97.7, 101.0, 92.0 if sweep else 93.0, signal_volume
+        elif 205 <= i <= 215:
+            c = 98.0 if no_edge else 110.0
+            o = 98.0 + future_gap if i == 205 else c
+            high, low, v = max(c, o) + 1, min(c, o) - 1, 1000.0
+        elif i >= 216:
+            c = o = (96.0 if i == 216 else 98.0) if no_edge else 105.0
+            high, low, v = c + (2.0 if i == 216 else 1.0), c - 1.0, 1000.0
+        else:
+            c = o = 100.0
+            high, low, v = 101.0, 99.0, 1000.0
+        rows.append((day, "NEW", o, high, low, c, v, True))
+        # A legacy volume-confirmed breakout at turn one's last close.
+        if i == 203:
+            o, c, v = 20.0, 22.0, 1500.0
+        elif 204 <= i <= 214:
+            o = c = 22.2
+            v = 1000.0
+        elif i >= 215:
+            o = c = 21.5
+            v = 1000.0
+        else:
+            o = c = 20.0
+            v = 1000.0
+        rows.append((day, "OLD", o, max(o, c) + 0.5, min(o, c) - 0.5, c, v, True))
+    return {
+        "sessions": days,
+        "bars": pd.DataFrame(rows, columns=("date", "ticker", "open", "high", "low", "close", "volume", "bar_valid")),
+        "membership": pd.DataFrame([
+            {"ticker": ticker, "effective_date": days[0], "member": 1}
+            for ticker in ("NEW", "OLD")
+        ]),
+    }
+
+
+def first(data, scenario=STRESS_COST_SCENARIO, end=203):
+    days = data["sessions"]
+    return evaluate_schedule(
+        data, ((days[199], P0),), start=days[200], end=days[end], friction_scenario=scenario,
+    )
+
+
+def extend(data, parent, *, policy=NOVEL, activation=204, end=218):
+    days = data["sessions"]
+    return append_turn(
+        data, parent, expected_parent_sha256=content_hash(parent), activation=days[activation],
+        policy=policy, end=days[end],
+    )
+
+
+def fills(receipt, name):
+    return [row for row in receipt["fills"] if row["ticker"] == name]
+
+
+def test_sixty_distinct_atoms_and_commutative_canonical_settings():
+    assert len(allowed_atoms()) == len(set(allowed_atoms())) == 60
+    shuffled = EntryExpression(tuple(reversed(SIGNAL.atoms)))
+    assert shuffled == SIGNAL
+    assert shuffled.digest() == SIGNAL.digest() == sha256(SIGNAL.canonical_bytes()).hexdigest()
+    assert EntryExpression.from_json(SIGNAL.canonical_bytes()) == SIGNAL
+    assert EntryExpression.from_json(
+        b'{"atoms":[{"op":">=","threshold":-0.0,"feature":"close_return","window":1}]}'
+    ).canonical_bytes() == EntryExpression((Atom("close_return", 1, ">=", 0),)).canonical_bytes()
+    assert PolicySpec.from_settings(NOVEL.settings()) == NOVEL
+
+
+@pytest.mark.parametrize(("feature", "window", "threshold", "prior", "current", "expected"), [
+    ("close_return", 3, 0, [bar(c=99), bar(c=100), bar(c=101)], bar(c=102), 102 / 99 - 1),
+    ("relative_volume", 5, 1.2, [bar(v=i) for i in range(800, 1300, 100)], bar(v=1200), 1.2),
+    ("close_location", None, .75, [], bar(c=101), .75),
+    ("relative_range", 5, 1.5, [bar()] * 5, bar(h=104), 1.5),
+    ("floor_distance", 5, -.01, [bar()] * 5, bar(low=97), 97 / 98 - 1),
+])
+def test_primitive_formulas_use_exact_lags_and_exclude_current_denominator(feature, window, threshold, prior, current, expected):
+    atom = Atom(feature, window, ">=", threshold)
+    assert atom.value([bar(low=1, c=1, o=1, h=2, v=1), *prior], current) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("raw", [
+    b"null", b"[]", b'{"atoms":[]}', b'{"atoms":[],"code":"import os"}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">=","threshold":NaN}]}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">=","threshold":1e999}]}',
+    b'{"atoms":[{"feature":"close_return","window":true,"op":">=","threshold":0}]}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">=","threshold":false}]}',
+    b'{"atoms":[{"feature":"close_return","window":1.0,"op":">=","threshold":0}]}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">","threshold":0}]}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">=","threshold":0.01}]}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">=","threshold":0,"threshold":0}]}',
+    b'{"atoms":[{"feature":"close_location","window":0,"op":"<=","threshold":0.5}]}',
+    b'{"atoms":[{"feature":"future_close","window":1,"op":"<=","threshold":0}]}',
+    b'{"atoms":[{"feature":"close_return","window":1,"op":">=","threshold":0,"eval":"exit()"}]}',
+    b'{"atoms":[]}\xff', b' ' * 513,
+])
+def test_strict_json_and_atom_schema_reject(raw):
+    with pytest.raises(ValueError):
+        EntryExpression.from_json(raw)
+
+
+def test_invalid_duplicate_contradiction_and_policy_confusion():
+    with pytest.raises(ValueError, match="duplicate atom"):
+        EntryExpression((Atom("close_return", 1, ">=", 0.0), Atom("close_return", 1, ">=", -0.0)))
+    with pytest.raises(ValueError, match="contradictory"):
+        EntryExpression((Atom("close_return", 1, ">=", .02), Atom("close_return", 1, "<=", -.02)))
+    with pytest.raises(ValueError, match="validated"):
+        PolicySpec(entry_rule="expression", entry_expression={"atoms": []})
+    with pytest.raises(ValueError, match="ambiguous"):
+        PolicySpec(entry_expression=SIGNAL)
+    with pytest.raises(ValueError, match="fixed settings"):
+        PolicySpec(entry_rule="expression", entry_expression=SIGNAL, exit_sessions=20)
+
+
+def test_missing_and_zero_invalid_fail_false_for_both_operators():
+    for op in (">=", "<="):
+        location = Atom("close_location", None, op, .5)
+        assert not location.matches([], bar(o=100, h=100, low=100, c=100))
+        assert not location.matches([], bar(c=float("nan")))
+        assert not location.matches([], bar(c=103))
+        volume = Atom("relative_volume", 5, op, 1.2)
+        assert not volume.matches([bar()] * 4, bar())
+        assert not volume.matches([bar(v=0)] * 5, bar())
+        assert not volume.matches([bar(v=float("inf"))] * 5, bar())
+        assert not volume.matches([bar(v=5e-324)] * 5, bar(v=1e300))
+        range_atom = Atom("relative_range", 5, op, 1.2)
+        assert not range_atom.matches([bar(o=100, h=100, low=100, c=100)] * 5, bar())
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_new_closed_trade_with_both_cost_legs_missed_by_p0_and_ema(scenario):
+    data = synthetic()
+    days = data["sessions"]
+    parent = first(data, scenario)
+    assert [x["ticker"] for x in parent["pending_intents"]["entries"]] == ["OLD"]
+    result = extend(data, parent)
+    assert result["status"] == "complete"
+    assert result["fills"][0]["ticker"] == "OLD" and result["fills"][0]["date"] == days[204]
+    assert all(x["ticker"] != "NEW" for x in result["continuity"][3]["pending_intents"]["entries"])
+    assert result["continuity"][4]["policy"] == NOVEL.settings()
+    assert [x["ticker"] for x in result["continuity"][4]["pending_intents"]["entries"]] == ["NEW"]
+    buy, sell = fills(result, "NEW")
+    assert (buy["side"], buy["date"], buy["reference_price"]) == ("BUY", days[205], 98.0)
+    assert (sell["side"], sell["date"], sell["reference_price"]) == ("SELL", days[217], 105.0)
+    assert sell["quantity"] == buy["quantity"]
+    assert all(row["spread_cost_usd"] > 0 and row["market_impact_cost_usd"] > 0 for row in (buy, sell))
+    pnl = next(x["pnl"] for x in result["metrics"]["closed_trades"] if x["ticker"] == "NEW")
+    assert pnl == pytest.approx(round(buy["cash_delta"], 2) + round(sell["cash_delta"], 2), abs=.005)
+    assert pnl > 0
+    for legacy in (P0, EMA):
+        assert not fills(extend(data, parent, policy=legacy), "NEW")
+    # Legacy also misses the signal close even if its own volume gate is met.
+    raised = synthetic(signal_volume=1500.0)
+    for legacy in (P0, EMA):
+        before = first(raised, scenario)
+        assert not fills(extend(raised, before, policy=legacy), "NEW")
+
+
+@pytest.mark.parametrize("kwargs", [{"sweep": False}, {"close_location": False}])
+def test_each_atom_needed_on_fixture(kwargs):
+    data = synthetic(**kwargs)
+    assert not fills(extend(data, first(data)), "NEW")
+
+
+def test_matched_no_edge_path_executes_same_entry_but_pays_both_cost_legs():
+    data = synthetic(no_edge=True)
+    result = extend(data, first(data))
+    positive = synthetic()
+    buy, sell = fills(result, "NEW")
+    assert buy == fills(extend(positive, first(positive)), "NEW")[0]
+    assert buy["reference_price"] == sell["reference_price"] == 98.0
+    trade = next(row for row in result["metrics"]["closed_trades"] if row["ticker"] == "NEW")
+    assert trade["pnl"] < 0
+    fees = sum(row["spread_cost_usd"] + row["market_impact_cost_usd"] for row in (buy, sell))
+    assert -trade["pnl"] == pytest.approx(fees, abs=.02)
+
+
+def test_append_rehydrates_expression_and_pause_preserves_exit_and_held_marks():
+    data = synthetic()
+    parent = first(data)
+    novel_parent = extend(data, parent, end=206)
+    combined = extend(data, novel_parent, policy=CASH, activation=207)
+    assert combined["continuity"][:7] == novel_parent["continuity"]
+    assert combined["strategy_schedule"][1]["policy"] == NOVEL.settings()
+    assert [fill["side"] for fill in fills(combined, "NEW")] == ["BUY", "SELL"]
+    assert combined["continuity"][7]["policy"] == CASH.settings()
+    assert combined["continuity"][7]["pending_intents"]["entries"] == []
+    with pytest.raises(ValueError, match="first unseen"):
+        extend(data, novel_parent, policy=CASH, activation=206)
+
+
+def test_unseen_open_mutation_preserves_first_novel_close_and_old_ledger():
+    baseline, altered = synthetic(), synthetic(future_gap=3.0)
+    parent = first(baseline)
+    checkpoint = extend(baseline, parent, end=204)
+    assert extend(altered, parent, end=204) == checkpoint
+    normal, changed = extend(baseline, parent), extend(altered, parent)
+    assert normal["continuity"][:5] == changed["continuity"][:5] == checkpoint["continuity"]
+    assert normal["fills"][0] == changed["fills"][0]
+    assert fills(normal, "NEW")[0]["date"] == fills(changed, "NEW")[0]["date"]
+    assert fills(normal, "NEW")[0]["reference_price"] != fills(changed, "NEW")[0]["reference_price"]
+    assert normal["metrics"]["total_return"] != changed["metrics"]["total_return"]
+
+
+def test_valid_prior_warmup_and_membership_still_required():
+    data = synthetic()
+    mask = (data["bars"]["ticker"] == "NEW") & (data["bars"]["date"] == data["sessions"][5])
+    data["bars"].loc[mask, "volume"] = 0
+    assert not fills(extend(data, first(data)), "NEW")
+    data = synthetic()
+    data["membership"].loc[data["membership"]["ticker"] == "NEW", "effective_date"] = data["sessions"][205]
+    assert not fills(extend(data, first(data)), "NEW")
+
+
+def test_append_rejects_falsified_parent_and_nonstandard_exit_schedule():
+    data = synthetic()
+    days = data["sessions"]
+    parent = first(data)
+    altered = deepcopy(parent)
+    altered["continuity"][-1]["valuation"]["cash"] += 1
+    with pytest.raises(ValueError, match="reconciliation failed"):
+        extend(data, altered)
+    with pytest.raises(ValueError, match="exit policy"):
+        evaluate_schedule(
+            data, ((days[199], PolicySpec(exit_sessions=5)), (days[204], NOVEL)),
+            start=days[200], end=days[218],
+        )
+
+
+@pytest.mark.parametrize(("name", "scenario"), list(product(("breakout", "ema_cross"), SCENARIOS)))
+def test_active_native_p0_ema_receipts_equal_and_fixed_prefix_matches_uninterrupted(name, scenario):
+    data = synthetic()
+    days = data["sessions"]
+    policy = PolicySpec(entry_rule=name)
+    previous = evaluate_schedule(data, ((days[199], policy),), start=days[200], end=days[203], friction_scenario=scenario)
+    actual = extend(data, previous, policy=policy)
+    uninterrupted = evaluate_schedule(data, ((days[199], policy),), start=days[200], end=days[218], friction_scenario=scenario)
+    assert actual["continuity"][:4] == previous["continuity"]
+    assert actual["continuity"] == uninterrupted["continuity"]
+    assert actual["fills"] == uninterrupted["fills"] and fills(actual, "OLD")
+    oracle = native.evaluate_policy(
+        data, native.PolicySpec(entry_rule=name), start=days[200], end=days[218], friction_scenario=scenario,
+    )
+    assert {key: value for key, value in actual.items() if key not in ("continuity", "strategy_schedule")} == oracle
+    assert sha256(Path(native.__file__).read_bytes()).hexdigest() == (
+        "3cdbac045787f5a47f1354cd26ac80d53fe926c49a1902da60854cdf7ec2ebb3"
+    )

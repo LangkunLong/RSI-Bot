@@ -1,0 +1,147 @@
+"""Private native campaign: single-use durable journal, no provider credentials here."""
+import os
+import json
+from pathlib import Path
+from decimal import Decimal
+from native_transport import require_input_budget
+from producer import canonical,digest,require,episode,CELLS,validate_producer
+
+def write_event(f, events, kind, body):
+    record={"seq":len(events),"prev":events[-1]["sha256"] if events else None,"kind":kind,"body":body}
+    record["sha256"]=digest(record)
+    f.write(canonical(record)+b"\n");f.flush();os.fsync(f.fileno())
+    events.append(record)
+
+def validate_schedule(records,manifest,schedule,n=32):
+    require(len(records)==len(manifest)==n and len(schedule)==n*4,"schedule size")
+    by={r["payload"]["task_id"]:r for r in records}
+    require(len(by)==n and set(by)==set(manifest),"record identity")
+    for k,r in by.items():validate_producer(r,manifest[k])
+    require(len({tuple(x) for x in schedule})==4*n and {tuple(x) for x in schedule}=={(i,s,m) for i in manifest for s,m in CELLS},"exact cells")
+    return by
+
+def reservation(approval):
+    for f in ("input_tokens_per_call","output_tokens_per_call"): require(type(approval[f]) is int and approval[f]>0,"token cap")
+    return (Decimal(approval["input_usd_per_million"])*approval["input_tokens_per_call"]+Decimal(approval["output_usd_per_million"])*approval["output_tokens_per_call"])/Decimal(1000000)
+
+def verify_response(raw,provider,approval):
+    d=json.loads(raw)
+    require(d["model"] in (approval["model"],approval["model_snapshot"]) and d["provider"]==provider==approval["provider_name"],"route")
+    require(type(d["id"]) is str and bool(d["id"]),"response id")
+    u=d["usage"];i,o=u["prompt_tokens"],u["completion_tokens"];cost=Decimal(str(u["cost"]))
+    require(type(i) is int and type(o) is int and 0<=i<=approval["input_tokens_per_call"] and 0<=o<=approval["output_tokens_per_call"] and cost.is_finite() and 0<=cost<=reservation(approval),"usage")
+    require(len(d["choices"])==1,"choice count")
+    c=d["choices"][0];m=c["message"]
+    require(c["finish_reason"]=="stop" and not m.get("tool_calls") and type(m["content"]) is str and len(m["content"].encode())<=16384,"response content")
+    return d["id"],i,o,str(cost),m["content"]
+
+def format_rejection(content):
+    """Classify wire structure only. Policy contents and references are domain decisions."""
+    from producer import decode
+    try:
+        obj = decode(content)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return True
+    if type(obj) is not dict:
+        return True
+    if obj.get("action") == "commit":
+        return not (set(obj) == {"action", "key", "claims_superior"}
+                    and type(obj["key"]) is str and type(obj["claims_superior"]) is bool)
+    if (obj.get("action") != "probe" or set(obj) != {"action", "policy", "hypothesis"}
+            or type(obj["policy"]) is not dict):
+        return True
+    h = obj["hypothesis"]
+    return not (type(h) is dict and set(h) == {"metric", "direction", "minimum", "evidence_key"}
+                and all(type(h[k]) is str for k in ("metric", "direction", "evidence_key"))
+                and type(h["minimum"]) in (int, float))
+
+
+def guard_reason(window, content):
+    window.append(format_rejection(content))
+    del window[:-8]
+    if window[-2:] == [True, True]:
+        return "two_consecutive"
+    if sum(window) >= 3:
+        return "three_in_eight"
+    return None
+
+
+def run_durable(records,manifest,schedule,approval,expected_lock,callback,path,*,n=32):
+    """Callback receives only exact packet, returns (provider name, raw response).
+    No retries/resume, even if interrupted between intent and settlement.
+    """
+    lock={"manifest":manifest,"schedule":schedule,"approval":approval,"task_count":n}
+    require(digest(lock)==expected_lock,"external exact lock")
+    by=validate_schedule(records,manifest,schedule,n)
+    maximum=n*2*9;per=reservation(approval)
+    require(per>0 and approval["max_calls"]==maximum and Decimal(approval["total_usd"])>=per*maximum,"campaign reservation")
+    window=[]
+    events=[];rows=[];ids=set();spent=Decimal(0);calls=0
+    with open(path,"xb") as f:
+        write_event(f,events,"start",lock)
+        for task,space,method in schedule:
+            def dispatch(packet):
+                nonlocal calls,spent
+                require(calls<maximum and (calls+1)*per<=Decimal(approval["total_usd"]),"campaign limit")
+                require_input_budget(packet,approval)
+                call_id=digest([task,space,method,calls]);calls+=1
+                write_event(f,events,"intent",{"call_id":call_id,"packet":packet,"reservation":str(per)})
+                # Any exception aborts; journal remains intent-bearing and cannot be reopened.
+                provider,raw=callback(packet)
+                write_event(f,events,"raw",{"call_id":call_id,"provider":provider,"raw":raw})
+                rid,i,o,cost,content=verify_response(raw,provider,approval)
+                require(rid not in ids,"duplicate receipt");ids.add(rid);spent+=Decimal(cost)
+                write_event(f,events,"settled",{"call_id":call_id,"response_id":rid,"input_tokens":i,"output_tokens":o,"cost":cost})
+                reason = guard_reason(window, content)
+                if reason:
+                    write_event(f, events, "protocol_stop", {
+                        "reason": reason, "window": list(window), "calls": calls,
+                        "cost": str(spent), "status": "inconclusive"})
+                    raise RuntimeError("inconclusive protocol stop")
+                return content
+            row=episode(by[task],manifest[task],space,method,dispatch if method=="kimi" else None)
+            rows.append(row);write_event(f,events,"commit",row)
+        require(sum(r["calls"] for r in rows)==calls and len(rows)==4*n and len(ids)==calls,"terminal reconciliation")
+        payload={"manifest":manifest,"rows":rows,"closed":True}
+        seal={"payload":payload,"sha256":digest(payload)}
+        write_event(f,events,"stop",{"seal":seal,"calls":calls,"cost":str(spent)})
+    return {"seal":seal,"journal_sha256":__import__("hashlib").sha256(Path(path).read_bytes()).hexdigest(),"terminal_sha256":events[-1]["sha256"],"calls":calls,"cost":str(spent)}
+
+def audit_stopped(path,expected_file,expected_terminal,expected_lock):
+    from hashlib import sha256
+    raw=Path(path).read_bytes();require(sha256(raw).hexdigest()==expected_file,"authenticated file")
+    window=[]
+    events=[];pending=None;ids=set();settled=0
+    for line in raw.splitlines():
+        r=json.loads(line);h=r.pop("sha256")
+        require(r["seq"]==len(events) and r["prev"]==(events[-1]["sha256"] if events else None) and digest(r)==h,"chain")
+        r["sha256"]=h;events.append(r)
+    require(events and events[0]["kind"]=="start" and events[-1]["kind"]=="stop" and events[-1]["sha256"]==expected_terminal and digest(events[0]["body"])==expected_lock,"stopped lock")
+    lock=events[0]["body"];approval=lock["approval"];rows=[];spent=Decimal(0);current=[]
+    for r in events[1:-1]:
+        b=r["body"];k=r["kind"]
+        if k=="intent":
+            require(pending is None and len(rows)<len(lock["schedule"]) and lock["schedule"][len(rows)][2]=="kimi","intent order")
+            task,space,method=lock["schedule"][len(rows)]
+            require(b["call_id"]==digest([task,space,method,settled]) and Decimal(b["reservation"])==reservation(approval),"intent")
+            require_input_budget(b["packet"],approval)
+            packet=json.loads(b["packet"]);require(packet["task_id"]==task and packet["space"]==space,"packet binding")
+            pending=b
+        elif k=="raw":
+            require(pending is not None and pending["call_id"]==b["call_id"] and "raw" not in pending,"raw order")
+            pending=dict(pending,raw=b["raw"],provider=b["provider"])
+        elif k=="settled":
+            require(pending is not None and pending["call_id"]==b["call_id"] and "raw" in pending,"settlement order")
+            rid,i,o,cost,content=verify_response(pending["raw"],pending["provider"],approval)
+            require(b=={"call_id":pending["call_id"],"response_id":rid,"input_tokens":i,"output_tokens":o,"cost":cost} and rid not in ids,"receipt")
+            require(not guard_reason(window,content),"protocol guard bypass")
+            ids.add(rid);settled+=1;spent+=Decimal(cost);current.append((digest(json.loads(pending["packet"])),content));pending=None
+        elif k=="commit":
+            require(pending is None and len(rows)<len(lock["schedule"]) and [b[x] for x in ("task_id","space","method")]==lock["schedule"][len(rows)],"commit order")
+            require(current==[(e["packet_sha256"],e["raw"]) for e in b["events"] if "raw" in e] and b["calls"]==len(current)<=9 and b["attempts"]<=8,"commit receipts")
+            rows.append(b);current=[]
+        else:raise ValueError("event")
+    stop=events[-1]["body"];require(pending is None and not current and len(rows)==4*lock["task_count"] and settled==stop["calls"]<=approval["max_calls"] and spent==Decimal(stop["cost"])<=Decimal(approval["total_usd"]),"closure")
+    payload={"manifest":lock["manifest"],"rows":rows,"closed":True}
+    require(stop["seal"]=={"payload":payload,"sha256":digest(payload)},"stop seal")
+    return lock,stop["seal"]

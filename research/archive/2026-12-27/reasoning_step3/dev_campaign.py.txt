@@ -1,0 +1,100 @@
+"""Dev-only three-arm campaign. All model-facing packets come from unchanged producer."""
+import hashlib,json
+from pathlib import Path
+from decimal import Decimal
+import producer as p, campaign as c, native_transport as A, native_transport_B as B
+ARMS=('A','B','C')
+def transport(arm):
+    p.require(arm in ('A','B'),'model arm')
+    return A if arm=='A' else B
+
+def bind(records,manifest,schedule):
+    p.require(len(records)==len(manifest)==4 and len(schedule)==12,'four tasks/12 cells')
+    by={r['payload']['task_id']:r for r in records}
+    p.require(len(by)==4 and set(by)==set(manifest),'record identity')
+    for i,r in by.items():p.validate_producer(r,manifest[i])
+    p.require(len({tuple(x) for x in schedule})==12 and {tuple(x) for x in schedule}=={(i,a) for i in by for a in ARMS},'exact cells')
+    for cursor in range(0,12,3):
+        block=schedule[cursor:cursor+3]
+        p.require(len({i for i,a in block})==1 and tuple(a for i,a in block) in (ARMS,ARMS[1:]+ARMS[:1],ARMS[2:]+ARMS[:2]),'matched rotated block')
+    return by
+
+def run(records,manifest,schedule,approval,expected_lock,callbacks,path):
+    lock=dict(manifest=manifest,schedule=schedule,approval=approval,task_count=4)
+    p.require(p.digest(lock)==expected_lock,'external lock')
+    by=bind(records,manifest,schedule)
+    per=c.reservation(approval)
+    p.require(approval['max_calls']==72 and per*72==Decimal(approval['total_usd'])==Decimal('27.7512192'),'exact cap')
+    p.require(set(callbacks)=={'A','B'},'model arms')
+    events=[];rows=[];ids=set();window=[];spent=Decimal(0);calls=0
+    with Path(path).open('xb') as f:
+        def log(kind,body): c.write_event(f,events,kind,body)
+        log('start',lock)
+        for task,arm in schedule:
+            def dispatch(packet):
+                nonlocal calls,spent
+                t=transport(arm)
+                p.require(calls<72 and (calls+1)*per<=Decimal(approval['total_usd']),'campaign limit')
+                t.require_input_budget(packet,approval)
+                call_id=p.digest([task,arm,calls]);calls+=1
+                wire_sha=hashlib.sha256(t.request_bytes(packet,approval)).hexdigest()
+                log('intent',dict(call_id=call_id,arm=arm,packet=packet,wire_sha256=wire_sha,reservation=str(per)))
+                provider,raw=callbacks[arm](packet)
+                log('raw',dict(call_id=call_id,provider=provider,raw=raw))
+                rid,i,o,cost,content=c.verify_response(raw,provider,approval)
+                p.require(rid not in ids,'duplicate receipt');ids.add(rid);spent+=Decimal(cost)
+                log('settled',dict(call_id=call_id,response_id=rid,input_tokens=i,output_tokens=o,cost=cost))
+                reason=c.guard_reason(window,content)
+                if reason:
+                    log('protocol_stop',dict(reason=reason,window=list(window),calls=calls,cost=str(spent),status='inconclusive'))
+                    raise RuntimeError('inconclusive protocol stop')
+                return content
+            row=p.episode(by[task],manifest[task],'S1','systematic' if arm=='C' else 'kimi',None if arm=='C' else dispatch)
+            p.require(not row['fallback'],'fallback: incomplete dev pilot')
+            row=dict(row,arm=arm);rows.append(row);log('commit',row)
+        p.require(len(rows)==12 and len(ids)==calls==sum(r['calls'] for r in rows),'terminal reconciliation')
+        payload=dict(manifest=manifest,rows=rows,closed=True)
+        seal=dict(payload=payload,sha256=p.digest(payload))
+        log('stop',dict(seal=seal,calls=calls,cost=str(spent)))
+    return dict(seal=seal,journal_sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),terminal_sha256=events[-1]['sha256'],calls=calls,cost=str(spent))
+
+def audit(path,expected_file,expected_terminal,expected_lock,records):
+    raw=Path(path).read_bytes();p.require(hashlib.sha256(raw).hexdigest()==expected_file,'authenticated file')
+    ev=[]
+    for line in raw.splitlines():
+        x=json.loads(line);h=x.pop('sha256')
+        p.require(x['seq']==len(ev) and x['prev']==(ev[-1]['sha256'] if ev else None) and p.digest(x)==h,'chain')
+        ev.append(dict(x,sha256=h))
+    p.require(ev and ev[0]['kind']=='start' and ev[-1]['kind']=='stop' and ev[-1]['sha256']==expected_terminal and p.digest(ev[0]['body'])==expected_lock,'stopped lock')
+    lock=ev[0]['body'];approval=lock['approval'];by=bind(records,lock['manifest'],lock['schedule'])
+    per=c.reservation(approval);p.require(approval['max_calls']==72 and per*72==Decimal(approval['total_usd'])==Decimal('27.7512192'),'exact cap')
+    rows=[];ids=set();settled=[];pending=None;current=[];window=[];spent=Decimal(0)
+    for e in ev[1:-1]:
+        b=e['body'];kind=e['kind'];task,arm=lock['schedule'][len(rows)]
+        if kind=='intent':
+            p.require(pending is None and arm in ('A','B') and b['arm']==arm and b['call_id']==p.digest([task,arm,len(ids)]) and Decimal(b['reservation'])==per,'intent order')
+            pkt=json.loads(b['packet']);p.require(pkt['task_id']==task and pkt['space']=='S1','packet binding')
+            t=transport(arm);t.require_input_budget(b['packet'],approval)
+            p.require(b['wire_sha256']==hashlib.sha256(t.request_bytes(b['packet'],approval)).hexdigest(),'exact arm wire')
+            pending=b
+        elif kind=='raw':
+            p.require(pending is not None and 'raw' not in pending and pending['call_id']==b['call_id'],'raw order')
+            pending=dict(pending,raw=b['raw'],provider=b['provider'])
+        elif kind=='settled':
+            p.require(pending is not None and 'raw' in pending and pending['call_id']==b['call_id'],'settlement order')
+            rid,i,o,cost,content=c.verify_response(pending['raw'],pending['provider'],approval)
+            p.require(b==dict(call_id=pending['call_id'],response_id=rid,input_tokens=i,output_tokens=o,cost=cost) and rid not in ids,'settlement')
+            p.require(not c.guard_reason(window,content),'protocol guard bypass')
+            ids.add(rid);spent+=Decimal(cost);settled.append(dict(b,arm=arm));current.append((p.digest(json.loads(pending['packet'])),content));pending=None
+        elif kind=='commit':
+            p.require(pending is None and [b['task_id'],b['arm']]==[task,arm] and b['space']=='S1' and not b['fallback'],'commit identity')
+            p.require(current==[(x['packet_sha256'],x['raw']) for x in b['events'] if 'raw' in x] and b['calls']==len(current)<=9 and b['attempts']<=8,'commit receipts')
+            replies=iter(x[1] for x in current)
+            replay=p.episode(by[task],lock['manifest'][task],'S1','systematic' if arm=='C' else 'kimi',None if arm=='C' else lambda _:next(replies))
+            p.require(p.canonical(dict(replay,arm=arm))==p.canonical(b),'semantic replay')
+            rows.append(b);current=[]
+        else:raise ValueError('event')
+    end=ev[-1]['body'];p.require(pending is None and not current and len(rows)==12 and len(ids)==end['calls']<=72 and spent==Decimal(end['cost'])<=Decimal(approval['total_usd']),'closure')
+    payload=dict(manifest=lock['manifest'],rows=rows,closed=True)
+    p.require(end['seal']==dict(payload=payload,sha256=p.digest(payload)),'seal')
+    return lock,end['seal'],settled

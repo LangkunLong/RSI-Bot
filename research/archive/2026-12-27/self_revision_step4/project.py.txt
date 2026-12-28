@@ -1,0 +1,55 @@
+import json,sys,hashlib
+from pathlib import Path
+from decimal import Decimal
+D=Path(__file__).resolve().parent
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+from producer import canonical,digest,key,CASH,INCUMBENT
+from core.price_volume_gepa import m1
+H=lambda b:hashlib.sha256(b).hexdigest()
+def measure(r):return r['returns']+r['drawdowns']
+parent=json.loads((D/'stage/frozen_m1.json').read_bytes())
+episodes=[]
+pins={}
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+ data=(root/'journal.jsonl').read_bytes()
+ assert H(data)==j and H((root/'stopped.json').read_bytes())==s
+ pins[name]=[j,s]
+ packets=[];cost=[];num=probes=0
+ for line in data.splitlines():
+  row=json.loads(line);b=row['body'];k=row['kind']
+  if k=='intent':packets.append(json.loads(b['packet']))
+  if k=='settled':cost.append(b['cost'])
+  if k!='commit':continue
+  if (b['method']=='kimi' and b['space']=='S1') if i==2 else b['arm']=='A':
+   num+=1; probes+=b['attempts']
+   assert not b['fallback'] and len(packets)==len(cost)==len(b['events'])==b['attempts']+1
+   refs={key(CASH):'cash',key(INCUMBENT):'base'}
+   rows=[]
+   for t,(p,c,e) in enumerate(zip(packets,cost,b['events']),1):
+    assert digest(p)==e['packet_sha256'] and p['internal_only']=={k:parent[k] for k in ('instruction','research_notes')}
+    ref={x:refs[canonical(v['policy']).decode()] for x,v in p['available'].items()}
+    rid=f'R{i}.{num}.{t}'
+    a=json.loads(e['raw']);r=e['receipt'];status=r['status']
+    item=[rid,status,c]
+    if status=='committed':
+     assert ref[a['key']]==refs[b['chosen']]
+     item.extend([ref[a['key']],a['claims_superior']])
+    else:
+     h=a['hypothesis']
+     item.extend([h['metric'],h['direction'],h['minimum'],ref.get(h['evidence_key'],'unknown')])
+     if status=='evaluated':
+      refs[r['key']]=rid
+      item.extend([measure(r['result']),r['forecast']['signed_deltas'],r['forecast']['supported']])
+     elif status=='duplicate':item.append(refs.get(r.get('key'),'duplicate'))
+     else:item.append(r.get('error','domain').split(':')[0])
+    rows.append(item)
+   episodes.append(dict(base=measure(p['baseline']),cash=measure(p['cash']),attempts=b['attempts'],remaining=8-b['attempts'],rows=rows))
+  packets=[];cost=[]
+ assert (num,probes)==(n,count)
+packet=dict(parent_agent_hash=m1.agent_hash(parent),parent={k:parent[k] for k in ('instruction','research_notes')},legend='Training prefix only. R(run).episode.call chronological within each run. 32 S1 then 4 A. Measures return base/stress then drawdown base/stress. Rows id,status,USD then for committed: measured reference,claims superior (stop); otherwise metric,direction,minimum,reference then measures,signed deltas,supported for evaluations or error class/duplicate link. Eight optional attempts. Historical parent reporting obligations internal only.',episodes=episodes)
+(D/'stage/packet.json').write_bytes(canonical(packet))
+(D/'pins.json').write_bytes(canonical(pins))
+print(len(canonical(packet)),packet['parent_agent_hash'])

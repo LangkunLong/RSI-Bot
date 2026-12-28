@@ -1,0 +1,100 @@
+"""Existing exact public continuous helper bodies; imports redirected to private evaluator."""
+from collections import Counter
+from datetime import date
+from math import fsum
+from types import SimpleNamespace
+from dataclasses import dataclass
+from typing import Any
+from continuous_entry_evaluator import evaluate_policy_schedule,PolicyActivation,PolicySpec,BASE_COST_SCENARIO,STRESS_COST_SCENARIO,INITIAL_EQUITY_USD
+# Private fail-closed error alias, no optimizer behavior change.
+m1=SimpleNamespace(CampaignBlocked=RuntimeError)
+P0=PolicySpec()
+SCENARIOS=(BASE_COST_SCENARIO,STRESS_COST_SCENARIO)
+@dataclass(frozen=True)
+class Window:
+    sessions:tuple[str,...]
+    prefix_sha256:str
+def _evaluate(
+    data: dict[str, Any], schedule: tuple[PolicyActivation, ...], start: str, end: str, boundary: bool,
+) -> dict[str, Any]:
+    return {
+        scenario.scenario_id: evaluate_policy_schedule(
+            data, schedule, start=start, end=end, boundary=boundary, opening_policy=P0, friction_scenario=scenario,
+        )
+        for scenario in SCENARIOS
+    }
+
+
+def _check_carry(previous: dict[str, Any], current: dict[str, Any], old_end: str, first_day: str) -> None:
+    for name, prior in previous.items():
+        result = current[name]
+        for key in ("fills", "daily_equity", "skipped_entries"):
+            if [row for row in result[key] if row["date"] <= old_end] != prior[key]:
+                raise m1.CampaignBlocked(f"portfolio history changed at a boundary: {name}/{key}")
+        prefix = prior["continuity"]["fill_intents"]
+        new = result["continuity"]["fill_intents"]
+        if new[:len(prefix)] != prefix:
+            raise m1.CampaignBlocked("historical order lineage changed at a boundary")
+        pending = {order["intent_id"]: order for orders in prior["pending_intents"].values() for order in orders}
+        for fill, intent in zip(result["fills"][len(prefix):], new[len(prefix):], strict=True):
+            if fill["date"] == first_day:
+                expected = pending.get(intent["intent_id"])
+                if expected is None or any(expected.get(key) != val for key, val in intent.items()):
+                    raise m1.CampaignBlocked("first next-open fill did not preserve the committed prior order")
+
+
+def _window_metrics(results: dict[str, Any], window: Window) -> dict[str, Any]:
+    first, end = window.sessions[0], window.sessions[-1]
+    reduced = {}
+    for name, row in results.items():
+        if row["status"] != "complete":
+            reduced[name] = {"status": "incomplete", "metrics": None}
+            continue
+        earlier = [mark for mark in row["daily_equity"] if mark["date"] < first]
+        opening = earlier[-1]["equity"] if earlier else INITIAL_EQUITY_USD
+        start = earlier[-1]["date"] if earlier else first
+        daily = [mark for mark in row["daily_equity"] if first <= mark["date"] <= end]
+        marks = [mark["equity"] for mark in daily]
+        fills = [fill for fill in row["fills"] if first <= fill["date"] <= end]
+        trades = [trade for trade in row["metrics"]["closed_trades"] if first <= trade["exit_date"] <= end]
+        elapsed = (date.fromisoformat(end) - date.fromisoformat(start)).days
+        ratio = marks[-1] / opening
+        high = opening
+        drawdown = 0.0
+        for equity in marks:
+            high = max(high, equity)
+            drawdown = max(drawdown, 1.0 - equity / high)
+        reduced[name] = {
+            "status": "complete",
+            "metrics": {
+                "cagr": ratio ** (365.25 / elapsed) - 1.0 if elapsed else None,
+                "max_drawdown": drawdown, "total_return": ratio - 1.0,
+                "initial_equity": opening, "final_equity": marks[-1],
+                "closed_trade_count": sum(fill["side"] == "SELL" for fill in fills),
+            },
+            "diagnostics": {
+                "buy_fills": sum(fill["side"] == "BUY" for fill in fills),
+                "sell_fills": sum(fill["side"] == "SELL" for fill in fills),
+                "exit_counts": dict(Counter(trade["exit_reason"] for trade in trades)),
+                "skipped_entry_counts": dict(Counter(
+                    entry["reason"] for entry in row["skipped_entries"] if first <= entry["date"] <= end
+                )),
+                "mean_close_exposure": fsum(mark["exposure"] for mark in daily) / len(daily),
+                "end_cash_usd": row["continuity"]["cash_cents"] / 100,
+                "end_open_positions": len(row["open_positions"]),
+                "turnover_over_window_open_equity": fsum(fill["gross_value"] for fill in fills) / opening,
+                "friction_usd": fsum(
+                    fill[key] for fill in fills
+                    for key in ("spread_cost_usd", "market_impact_cost_usd", "commission_usd")
+                ),
+                "prior_close_spy_regime_sessions": dict(Counter(mark["prior_close_spy_regime"] for mark in daily)),
+                "last_evaluated_signal_close_spy_regime": row["continuity"]["prior_close_spy_regime"],
+            },
+        }
+    return reduced
+
+
+def _probe_metrics(data, schedule, window, start, end, boundary, policy):
+    edited = (*schedule[:-1], PolicyActivation(window.sessions[0], policy))
+    return _window_metrics(_evaluate(data, edited, start, end, boundary), window)
+
