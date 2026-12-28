@@ -1,0 +1,43 @@
+import gate as g,pickle,ast,httpx,json,inspect
+c=g.continuous;m=g.m1
+assert g.h(g.D/'caps.json')=='<PRIVATE_CAP_SHA256>'
+assert g.caps()==json.load(open('caps.json'))
+plans=[]
+for n in g.order:
+ p=g.plan_for(n)
+ assert m.canonical_json_bytes(p)==open(n+'.json','rb').read() and p['max_dispatches']==21
+ assert ('entry_origin_feedback' in p)==n.endswith('B')
+ plans.append({k:v for k,v in p.items() if k not in ('entry_origin_feedback','paid_execution','plan_sha256')})
+assert plans.count(plans[0])==4
+print('plans PASS',flush=True)
+a,kw,old=pickle.load(open('exec_state.bin','rb'))
+agent=kw['agent']
+A=c._request(*a,**dict(kw,entry_origin=None));B=c._request(*a,**kw)
+assert old==A
+def size(r):return len(m.canonical_json_bytes(dict(agent=agent,request=r)))
+def corr(r):return c._correction_request(r,'window:3:decision:1','x'*c._CORRECTION_REASON_CHARS)
+approval=p['approval'];runtime={'reasoning_effort':'medium'}
+canonical_json_bytes=m.canonical_json_bytes
+_openrouter_schema=g.price_volume_model._openrouter_schema
+expr=next(n.value for n in ast.walk(ast.parse(inspect.getsource(g.price_volume_model.invoke_openrouter))) if isinstance(n,ast.keyword) and n.arg=='json')
+for x,y in [(A,B),(corr(A),corr(B))]:
+ z=json.loads(json.dumps(y));z.pop('entry_origin_v1');z['context_sha256']=x['context_sha256']
+ if 'correction' in z:z['correction']['original_context_sha256']=x['correction']['original_context_sha256']
+ assert z==x and m._continuous_origin_fits(agent,y)
+ for request in [x,y]:
+  wire=eval(compile(ast.Expression(expr),'wire','eval'))
+  length=len(httpx.Request('POST','https://offline.invalid',json=wire).content)
+  assert length<1048576 and wire['max_tokens']==2048 and wire['provider']['only']==['kt/mxfp4'] and not wire['provider']['allow_fallbacks']
+  print('packet/wire',size(request),length)
+ q=dict(y,pad='')
+ q['pad']='x'*(16384-size(q)+size(y)-size(x))
+ q['entry_origin_v1']={'pad':''}
+ q['entry_origin_v1']['pad']='x'*(20480-size(q))
+ assert size(q)==20480 and m._continuous_origin_fits(agent,q)
+ assert not m._continuous_origin_fits(agent,dict(q,pad=q['pad']+'x'))
+ q['entry_origin_v1']['pad']+='x'
+ assert not m._continuous_origin_fits(agent,q)
+try:c._request(*a,**dict(kw,entry_origin=dict(kw['entry_origin'],extra='x'*4096)))
+except m.CampaignBlocked:pass
+else:raise AssertionError
+print('PASS')
