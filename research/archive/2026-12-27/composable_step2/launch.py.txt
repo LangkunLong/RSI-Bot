@@ -1,0 +1,98 @@
+"""Owner-approved single-use launch and authenticated stopped receipt.
+No execution on import; lock and approval are external coordinator inputs.
+"""
+from pathlib import Path
+import hashlib,json,os,re,stat,subprocess,zipfile
+from producer import canonical,digest,require,validate_producer
+from campaign import run_durable,audit_stopped,validate_schedule
+from native_transport import attest_route,native_callback,client_factory
+
+FILES=("campaign.py","current_entry_evaluator.py","entry_expression.py","frozen_m1.json","launch.py","native_transport.py","producer.py","source-identity.txt")
+BASE="3ea83be696d6ca75c46e44421a94ae5d848d1ca1"
+TREE="01be841688c6a5e861fd6b6dd57784d31bd1e042"
+M1="d8ade1c65898d20fa7dc39fe3276b14c54d9a2d3c3ba8073b36577d4c11cf0d9"
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+def sha(b):return hashlib.sha256(b).hexdigest()
+def file_sha(p):return sha(Path(p).read_bytes())
+def zip_read(path,expected,allow):
+    require(file_sha(path)==expected,"archive hash")
+    with zipfile.ZipFile(path) as z:
+        infos=z.infolist();names=[i.filename for i in infos]
+        require(len(names)==len(set(names)) and set(names)==set(allow),"archive allowlist")
+        require(all(not i.is_dir() and stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG) and i.file_size<=2_000_000 for i in infos),"regular bounded archive")
+        return {i.filename:z.read(i) for i in infos}
+def inspect_batch(path,expected,manifest_file_sha,n=32):
+    # First pin entire archive before reading any member.
+    require(file_sha(path)==expected,"batch hash")
+    with zipfile.ZipFile(path) as z: raw=z.read("manifest.json")
+    require(sha(raw)==manifest_file_sha,"batch manifest file hash")
+    mf=json.loads(raw);require(set(mf)=={"contract","expected_commitments","schedule","schema","task_count"} and mf["schema"]=="blinded-pilot-producer-batch-v1" and mf["task_count"]==n and mf["expected_commitments"]==4*n and len(mf["schedule"])==n,"batch manifest")
+    require(all(set(r)=={"task_id","producer_sha256","cell_order"} and re.fullmatch("[0-9a-f]{32}",r["task_id"]) for r in mf["schedule"]),"task IDs")
+    manifest={r["task_id"]:r["producer_sha256"] for r in mf["schedule"]}
+    schedule=[[r["task_id"],*cell] for r in mf["schedule"] for cell in r["cell_order"]]
+    data=zip_read(path,expected,["manifest.json",*["tasks/"+i+".json" for i in manifest]])
+    records=[json.loads(data["tasks/"+i+".json"]) for i in manifest]
+    require(all(r["payload"]["contract"]==mf["contract"] for r in records),"batch contract")
+    validate_schedule(records,manifest,schedule,n)
+    return records,manifest,schedule
+def check_source(package,lock,source,checkout):
+    contents=zip_read(package,lock["producer_package_sha256"],FILES)
+    require({k:sha(v) for k,v in contents.items()}==lock["source_files"],"source manifest")
+    source=Path(source)
+    require(all((source/k).is_file() and not (source/k).is_symlink() and file_sha(source/k)==h for k,h in lock["source_files"].items()),"executed source mismatch")
+    require(lock["source_files"]["frozen_m1.json"]==M1,"frozen researcher")
+    def git(*args):return subprocess.check_output(["git","-C",str(checkout),*args],text=True).strip()
+    require(git("rev-parse","HEAD")==BASE and git("rev-parse","HEAD^{tree}")==TREE and not git("status","--porcelain","--untracked-files=all"),"exact clean public checkout")
+    import core.price_volume_model as core_model
+    require(Path(core_model.__file__).resolve()==(Path(checkout)/"core/price_volume_model.py").resolve(),"imported core identity")
+def check_lock(lock,expected,owner_approval,runtime):
+    require(digest(lock)==expected and lock["schema"]=="step2-retrospective-replay-v1","external launch lock")
+    require(lock["source_commit"]==BASE and lock["source_tree"]==TREE and lock["data_sha256"]==DATA and lock["runtime"]==RUNTIME==runtime,"source/data/runtime identity")
+    require(set(owner_approval)=={"owner_approved","lock_sha256","owner_message_id"} and owner_approval["owner_approved"] is True and owner_approval["lock_sha256"]==expected and isinstance(owner_approval["owner_message_id"],str) and bool(owner_approval["owner_message_id"].strip()),"owner explicit approval required")
+    a=lock["approval"]
+    require({k:a[k] for k in ("model","model_snapshot","endpoint","input_tokens_per_call","output_tokens_per_call","input_usd_per_million","output_usd_per_million","max_calls","total_usd","seconds_per_call")}=={"model":"moonshotai/kimi-k3.1-pro","model_snapshot":"moonshotai/kimi-k3.1-pro-20261023","endpoint":"kt/mxfp4","input_tokens_per_call":1048576,"output_tokens_per_call":2048,"input_usd_per_million":"0.35","output_usd_per_million":"9","max_calls":576,"total_usd":"222.0097536","seconds_per_call":90},"locked route and budget")
+    require(lock["reasoning"]=="medium" and lock["fallbacks"] is False and lock["retry"] is False and lock["task_count"]==32 and "provider_name" not in a,"locked campaign")
+def make_claim(path,expected):
+    # Exclusive durable file; never remove a claim after uncertain launch.
+    with open(path,"xb") as f:
+        f.write(canonical({"lock_sha256":expected}));f.flush();os.fsync(f.fileno())
+def stopped_receipt(path,result,launch_hash,campaign_hash):
+    st=Path(path).stat()
+    _,seal=audit_stopped(path,result["journal_sha256"],result["terminal_sha256"],campaign_hash)
+    require(canonical(seal)==canonical(result["seal"]),"closed producer")
+    return {"schema":"step2-stopped-v1","launch_lock_sha256":launch_hash,"campaign_lock_sha256":campaign_hash,"journal_sha256":result["journal_sha256"],"terminal_sha256":result["terminal_sha256"],"seal_sha256":seal["sha256"],"device":st.st_dev,"inode":st.st_ino,"size":st.st_size,"calls":result["calls"],"cost":result["cost"]}
+def verify_stopped(path,receipt,expected_receipt,launch_hash,campaign_hash):
+    require(digest(receipt)==expected_receipt and receipt["schema"]=="step2-stopped-v1" and receipt["launch_lock_sha256"]==launch_hash and receipt["campaign_lock_sha256"]==campaign_hash,"external stopped receipt")
+    # Inode identity is checked by original producer operator before transfer; a
+    # transferred exact journal is authenticated by its independent hash.
+    require(Path(path).stat().st_size==receipt["size"],"journal size")
+    lock,seal=audit_stopped(path,receipt["journal_sha256"],receipt["terminal_sha256"],campaign_hash)
+    require(seal["sha256"]==receipt["seal_sha256"],"stopped receipt seal")
+    return lock,seal
+def run_approved(*,lock,expected_lock,owner_approval,runtime,package,batch,checkout,output,key):
+    check_lock(lock,expected_lock,owner_approval,runtime)
+    require(str(output)==lock["output"]=="[PRIVATE_WORKSPACE_PATH]"
+            and Path(output).resolve()==Path(output),"exclusive replay path")
+    check_source(package,lock,Path(__file__).resolve().parent,checkout)
+    records,manifest,schedule=inspect_batch(batch,lock["data_sha256"],lock["batch_manifest_sha256"])
+    require(digest(manifest)==lock["manifest_sha256"] and digest(schedule)==lock["schedule_sha256"],"exact manifest/schedule")
+    a=lock["approval"]
+    output=Path(output);output.mkdir(mode=0o700);require(output.is_dir() and not any(output.iterdir()) and not output.is_symlink(),"empty exclusive output directory")
+    require(isinstance(key,str) and bool(key),"authorized runner key")
+    make_claim(output/"claim",expected_lock)
+    with client_factory(a["seconds_per_call"]) as client:
+        attestation=attest_route(client,a)
+        require(attestation["provider_name"]=="KT","exact provider")
+        a=dict(a,**attestation)
+        campaign_lock=digest({"manifest":manifest,"schedule":schedule,"approval":a,"task_count":32})
+        final={"approval":a,"campaign_lock_sha256":campaign_lock,"launch_lock_sha256":expected_lock}
+        with open(output/"route-final.json","xb") as f:
+            f.write(canonical(final));f.flush();os.fsync(f.fileno())
+        callback=native_callback(client,a,key,a["provider_name"])
+        journal=output/"journal.jsonl"
+        result=run_durable(records,manifest,schedule,a,campaign_lock,callback,journal)
+    receipt=stopped_receipt(journal,result,expected_lock,campaign_lock)
+    with open(output/"stopped.json","xb") as f:
+        f.write(canonical(receipt));f.flush();os.fsync(f.fileno())
+    return receipt

@@ -1,0 +1,15 @@
+import ctypes,os,sys,errno,subprocess
+lib=ctypes.CDLL("libseccomp.so.2")
+class Arg(ctypes.Structure):
+ _fields_=[("arg",ctypes.c_uint),("op",ctypes.c_uint),("datum_a",ctypes.c_uint64),("datum_b",ctypes.c_uint64)]
+lib.seccomp_init.argtypes=[ctypes.c_uint32];lib.seccomp_init.restype=ctypes.c_void_p
+lib.seccomp_syscall_resolve_name.argtypes=[ctypes.c_char_p];lib.seccomp_syscall_resolve_name.restype=ctypes.c_int
+lib.seccomp_rule_add_array.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_int,ctypes.c_uint,ctypes.POINTER(Arg)]
+lib.seccomp_load.argtypes=[ctypes.c_void_p]
+ctx=lib.seccomp_init(0x7fff0000);assert ctx
+for f in (2,10):
+ a=Arg(0,4,f,0)
+ assert lib.seccomp_rule_add_array(ctx,0x00050000|errno.EPERM,lib.seccomp_syscall_resolve_name(b"socket"),1,ctypes.byref(a))==0
+assert lib.seccomp_load(ctx)==0
+subprocess.run([sys.executable,"-c","import socket,errno;\nfor af in (socket.AF_INET,socket.AF_INET6):\n try: s=socket.socket(af); raise AssertionError('unexpected allowed')\n except OSError as e: assert e.errno==errno.EPERM\nprint('seccomp IPv4/IPv6 denied')"],check=True)
+os.execv(sys.executable,[sys.executable,*sys.argv[1:]])

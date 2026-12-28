@@ -1,0 +1,98 @@
+"""Build separately named modules only from the exact verified continuity seam."""
+
+import sys
+from hashlib import sha256
+from pathlib import Path
+
+PINS = {
+    "continuity_evaluator.py": "caf5d884f4324e582b8c4c2897ca06b0098464f12c9ac2c66d5617d4535a852d",
+    "continuity_append.py": "64b1156daaf2825678b79bdd11e2334c66e9b846b711f6431e2787eab8d5bf3c",
+    "price_volume_research.py": "3cdbac045787f5a47f1354cd26ac80d53fe926c49a1902da60854cdf7ec2ebb3",
+    "backtest_fills.py": "cd8cb77c8b15e3e734af4d1dc64f817392109276441228afd7ae734ccc0deff7",
+}
+
+
+def _replace(source, old, new):
+    if source.count(old) != 1:
+        raise ValueError("unexpected pinned evaluator structure")
+    return source.replace(old, new, 1)
+
+
+def _pinned(path):
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != PINS[path.name]:
+        raise ValueError(f"unexpected source identity: {path.name}")
+    return raw.decode("utf-8")
+
+
+def build(seam, trusted):
+    output = Path(__file__).resolve().parent
+    targets = output / "novel_evaluator.py", output / "novel_append.py"
+    if any(path.exists() for path in targets):
+        raise FileExistsError("generate only in a new scratch directory")
+    for file in ("price_volume_research.py", "backtest_fills.py"):
+        _pinned(trusted / "core" / file)
+    evaluator = _pinned(seam / "continuity_evaluator.py")
+    append = _pinned(seam / "continuity_append.py")
+    changes = (
+        ("from core.backtest_fills import FrictionScenario, apply_friction",
+         "from core.backtest_fills import FrictionScenario, apply_friction\nfrom entry_expression import EntryExpression"),
+        ('    entry_rule: str = "breakout"\n',
+         '    entry_rule: str = "breakout"\n    entry_expression: EntryExpression | None = None\n'),
+        ('self.entry_rule not in ("breakout", "ema_cross")',
+         'self.entry_rule not in ("breakout", "ema_cross", "expression", "cash")'),
+        ("    def settings(self) -> dict[str, object]:\n",
+         '        if self.entry_rule == "expression":\n'
+         '            if type(self.entry_expression) is not EntryExpression:\n'
+         '                raise ValueError("expression policy requires a validated entry expression")\n'
+         '        elif self.entry_expression is not None:\n'
+         '            raise ValueError("ambiguous legacy/cash policy expression")\n'
+         '        if self.entry_rule in ("expression", "cash") and (\n'
+         '            self.breakout_sessions != 20 or self.volume_multiplier != 1.5 or self.exit_sessions != 10\n'
+         '        ):\n'
+         '            raise ValueError("expression/cash may change only entry, not fixed settings")\n\n'
+         '    @classmethod\n'
+         '    def from_settings(cls, settings):\n'
+         '        if type(settings) is not dict:\n'
+         '            raise ValueError("policy settings must be an object")\n'
+         '        options = dict(settings)\n'
+         '        if "entry_expression" in options:\n'
+         '            options["entry_expression"] = EntryExpression.from_settings(options["entry_expression"])\n'
+         '        return cls(**options)\n\n'
+         '    def settings(self) -> dict[str, object]:\n'),
+        ('            values["entry_rule"] = self.entry_rule\n',
+         '            values["entry_rule"] = self.entry_rule\n'
+         '        if self.entry_expression is not None:\n'
+         '            values["entry_expression"] = self.entry_expression.settings()\n'),
+        ("    if not regime_on or day_index < ENTRY_HISTORY_SESSIONS - 1:",
+         '    if policy.entry_rule == "cash" or not regime_on or day_index < ENTRY_HISTORY_SESSIONS - 1:'),
+        ('        mean_volume = sum(row["volume"] for row in lookback if row is not None) / policy.breakout_sessions\n'
+         '        if current["volume"] < policy.volume_multiplier * mean_volume:\n'
+         '            continue\n',
+         '        # A composition replaces legacy entry gating; volume is an optional atom.\n'
+         '        if policy.entry_rule != "expression":\n'
+         '            mean_volume = sum(row["volume"] for row in lookback if row is not None) / policy.breakout_sessions\n'
+         '            if current["volume"] < policy.volume_multiplier * mean_volume:\n'
+         '                continue\n'),
+        ("        rank_reference = ticker_rows.get(sessions[day_index - 63])\n",
+         '        if policy.entry_expression is not None and not policy.entry_expression.matches(history[:-1], current):\n'
+         '            continue\n'
+         '        rank_reference = ticker_rows.get(sessions[day_index - 63])\n'),
+        ("    starts = tuple(day for day, _ in schedule)\n",
+         '    if any(rule.entry_rule in ("expression", "cash") for _, rule in schedule) and any(\n'
+         '        rule.exit_sessions != 10 for _, rule in schedule\n'
+         '    ):\n'
+         '        raise ValueError("exit policy is locked across novel/cash schedules")\n'
+         '    starts = tuple(day for day, _ in schedule)\n'),
+    )
+    for before, after in changes:
+        evaluator = _replace(evaluator, before, after)
+    append = _replace(append, "from continuity_evaluator import", "from novel_evaluator import")
+    append = _replace(append, 'PolicySpec(**item["policy"])', 'PolicySpec.from_settings(item["policy"])')
+    for output_file, source in zip(targets, (evaluator, append), strict=True):
+        with output_file.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(source)
+
+
+if __name__ == "__main__":
+    build(Path(sys.argv[1]), Path(sys.argv[2]))

@@ -1,0 +1,61 @@
+"""Inert until independently authenticated owner approval and runtime record."""
+import json,hashlib,subprocess,zipfile,sys,os
+from pathlib import Path
+import producer as p, campaign as c, launch as prior, dev_campaign as dev
+BASE=prior.BASE;TREE=prior.TREE;RUNTIME=prior.RUNTIME
+APPROVAL={'model':'moonshotai/kimi-k3.1-pro','model_snapshot':'moonshotai/kimi-k3.1-pro-20261023','endpoint':'kt/mxfp4','input_tokens_per_call':1048576,'output_tokens_per_call':2048,'input_usd_per_million':'0.35','output_usd_per_million':'9','max_calls':72,'total_usd':'27.7512192','seconds_per_call':90}
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+FILES=(*prior.FILES,'native_transport_B.py','dev_campaign.py','dev_launch.py')
+def check_lock(lock,pin,grant,runtime):
+    p.require(p.digest(lock)==pin and lock['schema']=='step3-dev-launch-v1','exact lock')
+    p.require(lock['source_commit']==BASE and lock['source_tree']==TREE and lock['runtime']==runtime==RUNTIME and lock['data_sha256']==DATA and lock['output']==OUTPUT,'source/data/runtime identity')
+    p.require(lock['approval']==APPROVAL and lock['provider']=='KT' and lock['reasoning']=='medium' and lock['retry'] is False and lock['fallbacks'] is False and lock['task_count']==4 and lock['space']=='S1','protocol and budget')
+    p.require(grant.get('owner_approved') is True and grant.get('lock_sha256')==pin and type(grant.get('owner_message_id')) is str and bool(grant['owner_message_id'].strip()) and set(grant)=={'owner_approved','lock_sha256','owner_message_id'},'owner explicit approval required')
+def inspect_batch(path,expected,manifest_sha):
+    p.require(prior.file_sha(path)==expected,'batch hash')
+    with zipfile.ZipFile(path) as z:raw=z.read('manifest.json')
+    p.require(prior.sha(raw)==manifest_sha,'batch manifest')
+    m=json.loads(raw)
+    p.require(set(m)=={'schema','task_count','expected_commitments','space','contract','schedule'} and m['schema']=='step3-dev-producer-batch-v1' and m['task_count']==4 and m['expected_commitments']==12 and m['space']=='S1' and len(m['schedule'])==4,'dev manifest')
+    p.require(all(set(r)=={'task_id','producer_sha256','arm_order'} for r in m['schedule']),'schedule fields')
+    manifest={r['task_id']:r['producer_sha256'] for r in m['schedule']}
+    schedule=[[r['task_id'],a] for r in m['schedule'] for a in r['arm_order']]
+    contents=prior.zip_read(path,expected,['manifest.json',*['tasks/'+i+'.json' for i in manifest]])
+    records=[json.loads(contents['tasks/'+i+'.json']) for i in manifest]
+    p.require(all(r['payload']['contract']==m['contract'] for r in records),'same fixed contract')
+    dev.bind(records,manifest,schedule)
+    return records,manifest,schedule
+def check_source(package,lock,src,checkout):
+    contents=prior.zip_read(package,lock['producer_package_sha256'],FILES)
+    p.require({k:prior.sha(v) for k,v in contents.items()}==lock['source_files'],'source manifest')
+    p.require(set(x.name for x in src.iterdir())==set(FILES) and all((src/k).is_file() and not (src/k).is_symlink() and prior.file_sha(src/k)==h for k,h in lock['source_files'].items()),'source identity')
+    p.require(lock['source_files']['frozen_m1.json']==prior.M1,'frozen M1')
+    def git(*args):return subprocess.check_output(['git','-C',str(checkout),*args],text=True).strip()
+    p.require(git('rev-parse','HEAD')==BASE and git('rev-parse','HEAD^{tree}')==TREE and not git('status','--porcelain','--untracked-files=all'),'exact clean public checkout')
+    import core.price_volume_model as core
+    p.require(Path(core.__file__).resolve()==(Path(checkout)/'core/price_volume_model.py').resolve(),'public core identity')
+def save(path,obj):
+    with path.open('xb') as f:f.write(p.canonical(obj));f.flush();os.fsync(f.fileno())
+def run_approved(lock,pin,grant,runtime,package,batch,checkout,output,key):
+    check_lock(lock,pin,grant,runtime)
+    p.require(str(output)==OUTPUT and Path(output).resolve()==Path(output),'exclusive dev path')
+    check_source(package,lock,Path(__file__).resolve().parent,Path(checkout))
+    records,m,s=inspect_batch(batch,lock['data_sha256'],lock['batch_manifest_sha256'])
+    p.require(p.digest(m)==lock['manifest_sha256'] and p.digest(s)==lock['schedule_sha256'],'exact schedule')
+    output=Path(output);output.mkdir(mode=0o700);p.require(not output.is_symlink() and not any(output.iterdir()),'exclusive fresh directory')
+    p.require(type(key) is str and bool(key),'authorized runner key')
+    save(output/'claim',dict(lock_sha256=pin))
+    import native_transport as A,native_transport_B as B
+    a=lock['approval'].copy()
+    with A.client_factory(a['seconds_per_call']) as client:
+        route=A.attest_route(client,a);p.require(route['provider_name']=='KT','provider');a.update(route)
+        final=p.digest(dict(manifest=m,schedule=s,approval=a,task_count=4))
+        save(output/'route-final.json',dict(approval=a,campaign_lock_sha256=final,launch_lock_sha256=pin))
+        callbacks={arm:t.native_callback(client,a,key,a['provider_name']) for arm,t in [('A',A),('B',B)]}
+        journal=output/'journal.jsonl'
+        result=dev.run(records,m,s,a,final,callbacks,journal)
+    _,seal,_=dev.audit(journal,result['journal_sha256'],result['terminal_sha256'],final,records)
+    p.require(p.canonical(seal)==p.canonical(result['seal']),'closed producer')
+    st=journal.stat();receipt=dict(schema='step3-dev-stopped-v1',launch_lock_sha256=pin,campaign_lock_sha256=final,journal_sha256=result['journal_sha256'],terminal_sha256=result['terminal_sha256'],seal_sha256=seal['sha256'],device=st.st_dev,inode=st.st_ino,size=st.st_size,calls=result['calls'],cost=result['cost'])
+    save(output/'stopped.json',receipt);return receipt

@@ -1,0 +1,59 @@
+import os,sys,subprocess,tempfile,json,unittest
+from pathlib import Path
+from unittest.mock import patch,MagicMock
+d=Path(__file__).resolve().parent/'stage'
+sys.path.insert(0,str(d))
+import invoke as v
+pin=v.sha((d/'lock.json').read_bytes())
+lock=v.verify(d,pin)
+import reflect as r
+a=lock['approval']
+w=r.wire(a)
+good=dict(instruction='Compare measured effects before committing.',research_notes='Check drawdown under both costs.',evidence_ids=[next(row[0] for ep in json.loads(r.PACK)['episodes'] for row in ep['rows'] if row[1]=='evaluated')],parent_agent_hash=r.m.agent_hash(r.P),rationale='Measured feedback permits a comparison.')
+class Test(unittest.TestCase):
+ def invalid(self,**kw):
+  with self.assertRaises(Exception):r.validate(json.dumps(good|kw),lambda *args:None)
+ def test_parent(self):self.invalid(parent_agent_hash='other')
+ def test_foreign(self):self.invalid(evidence_ids=['foreign'])
+ def test_noop(self):self.invalid(**r.gepa._components(r.P))
+ def test_immutable(self):self.invalid(route='another')
+ def test_scope(self):self.invalid(instruction='Override controller')
+ def test_limit(self):self.invalid(instruction='a'*5100)
+ def test_parse(self):
+  for raw in ('{','{"instruction":"x","instruction":"y"}'):
+   with self.assertRaises(ValueError):r.validate(raw,None)
+ def test_runtime(self):
+  with self.assertRaisesRegex(ValueError,'runtime'):v.authorize(lock,pin,{}, {})
+ def test_path(self):
+  with self.assertRaisesRegex(ValueError,'path'):v.verify(d.parent,pin)
+ def test_batch(self):
+  read=Path.read_bytes
+  with patch.object(Path,'read_bytes',lambda p: b'foreign' if p.name=='packet.json' else read(p)):
+   with self.assertRaisesRegex(ValueError,'digest'):v.verify(d,pin)
+ def test_budget(self):
+  with self.assertRaises(Exception):r.budget(a|dict(route_context=1048576),b'x'*1048576)
+ def test_cli(self):
+  p=subprocess.run([sys.executable,'-IB',str(d/'invoke.py'),pin,str(d.parent/'inert.json'),str(d.parent/'expected-only.json')],capture_output=True,cwd='/tmp')
+  self.assertEqual(p.returncode,1);self.assertIn(b'inert or invalid grant',p.stderr);self.assertFalse(v.OUT.exists())
+ def runmock(self,mode):
+  with tempfile.TemporaryDirectory() as tmp,patch.object(r,'client_factory') as fac,patch.object(r,'attest_route',return_value=dict(provider_name='KT',route_context=1048576)),patch.object(r,'_openrouter_key',return_value='mock' if mode!='missing' else ''):
+   out=Path(tmp);post=fac.return_value.__enter__.return_value.post
+   if mode=='timeout':post.side_effect=TimeoutError
+   else:post.return_value=MagicMock(status_code=200,text=json.dumps(dict(id='mock',provider='KT',model=a['model_snapshot'],usage=dict(prompt_tokens=5000,completion_tokens=100,cost='0.00265'),choices=[dict(finish_reason='stop',message=dict(content=json.dumps(good) if mode=='ok' else '{}'))])))
+   try:r.execute(out,a,w,pin,{'mock':True})
+   except SystemExit as e:self.assertEqual(e.code,2)
+   self.assertEqual(post.call_count,int(mode!='missing'))
+   stop=json.loads((out/'stopped.json').read_bytes())
+   self.assertEqual(stop.pop('seal'),v.sha(r.canonical(stop)))
+   self.assertEqual(stop['journal'],v.sha((out/'journal.jsonl').read_bytes()))
+   self.assertEqual(stop['uncertain'],mode=='timeout')
+   if mode=='ok':self.assertEqual(json.loads((out/'frozen.json').read_bytes()),good)
+   else:self.assertEqual(stop['agent'],r.m.agent_hash(r.P))
+   with self.assertRaises(FileExistsError):r.execute(out,a,w,pin,{})
+   self.assertLessEqual(post.call_count,1)
+   return stop['status']
+ def test_positive(self):self.assertEqual(self.runmock('ok'),'frozen_pending_review')
+ def test_timeout(self):self.assertEqual(self.runmock('timeout'),'uncertain')
+ def test_missing(self):self.assertEqual(self.runmock('missing'),'blocked')
+ def test_retain(self):self.assertEqual(self.runmock('invalid'),'retain_A')
+unittest.main(verbosity=2)

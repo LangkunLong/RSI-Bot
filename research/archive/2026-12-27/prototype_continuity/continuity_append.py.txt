@@ -1,0 +1,45 @@
+"""Append exactly one newly committed rule; compare prior complete execution proof."""
+from core.price_volume_agents import content_hash
+
+from continuity_evaluator import FrictionScenario, PolicySpec, evaluate_schedule
+
+
+def append_turn(data, previous, *, expected_parent_sha256, activation, policy, end):
+    """Replay from start: no checkpoint state hydration, future rule alters no prior close."""
+    if content_hash(previous) != expected_parent_sha256:
+        raise ValueError("previous receipt does not match its committed digest")
+    if previous.get("status") != "complete":
+        raise ValueError("cannot append an incomplete parent")
+    sessions = tuple(str(value) for value in data["sessions"])
+    parent_end = previous["end"]
+    if (
+        parent_end not in sessions
+        or sessions.index(parent_end) + 1 >= len(sessions)
+        or activation != sessions[sessions.index(parent_end) + 1]
+        or end not in sessions
+        or activation > end
+        or type(policy) is not PolicySpec
+    ):
+        raise ValueError("new rule must start at the first unseen signal close")
+    previous_schedule = tuple(
+        (item["signal_close"], PolicySpec(**item["policy"]))
+        for item in previous["strategy_schedule"]
+    )
+    scenario = FrictionScenario(**previous["scenario"])
+    published = evaluate_schedule(
+        data, previous_schedule, start=previous["start"], end=parent_end, friction_scenario=scenario,
+    )
+    if published != previous:
+        raise ValueError("prior receipt reconciliation failed")
+    appended = evaluate_schedule(
+        data, (*previous_schedule, (activation, policy)), start=previous["start"],
+        end=end, friction_scenario=scenario,
+    )
+    if appended["status"] != "complete":
+        raise ValueError("appended evaluation is incomplete")
+    # Comparison uses each close's per-holding marks, cash, equity and pending intent,
+    # not just block aggregate returns or a concatenation of reset accounts.
+    for key in ("continuity", "fills", "daily_equity"):
+        if [row for row in appended[key] if row["date"] <= parent_end] != previous[key]:
+            raise ValueError("append changed the prior execution prefix")
+    return appended

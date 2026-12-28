@@ -1,0 +1,69 @@
+import json,tempfile,unittest,hashlib,copy
+from pathlib import Path
+import producer as p,dev_campaign as dev,dev_launch as l
+from test_wire import fixture,reply
+ROOT=Path(__file__).resolve().parent
+def fixtures():
+ rows=[]
+ for i in range(4):
+  r=fixture();r['payload']['task_id']=str(i+1)*32;r['sha256']=p.digest(r['payload']);rows.append(r)
+ m={r['payload']['task_id']:r['sha256'] for r in rows}
+ s=[[task,a] for task in m for a in dev.ARMS]
+ ap=dict(l.APPROVAL,provider_name='KT',route_context=1048576)
+ lock=p.digest(dict(manifest=m,schedule=s,approval=ap,task_count=4))
+ return rows,m,s,ap,lock
+class Dev(unittest.TestCase):
+ def exercise(self,choose):
+  r,m,s,a,lock=fixtures();requests={arm:[] for arm in ('A','B')};dispatches=[]
+  def cb(arm):
+   def send(pkt):
+    dispatches.append(arm);q=json.loads(pkt);requests[arm].append(json.loads(dev.transport(arm).request_bytes(pkt,a)))
+    assert q['space']=='S1' and not {'arm','target','seed','family','other_arm'}&set(q)
+    raw=choose(q,pkt)
+    return 'KT',json.dumps(dict(model=a['model_snapshot'],provider='KT',id=str(len(dispatches)),usage=dict(prompt_tokens=100,completion_tokens=100,cost='0.001'),choices=[dict(finish_reason='stop',message=dict(content=raw))]))
+   return send
+  return r,m,s,a,lock,requests,dispatches,{x:cb(x) for x in ('A','B')}
+ def test_same_wire_and_semantic_replay(self):
+  r,m,s,a,lock,requests,dispatches,callbacks=self.exercise(lambda q,pkt:reply(pkt))
+  with tempfile.TemporaryDirectory() as td:
+   path=Path(td)/'j';out=dev.run(r,m,s,a,lock,callbacks,path)
+   _,seal,settled=dev.audit(path,out['journal_sha256'],out['terminal_sha256'],lock,r)
+   self.assertEqual((out['calls'],len(settled),len(seal['payload']['rows'])),(16,16,12))
+   for x,y in zip(requests['A'],requests['B']):
+    self.assertTrue(y['messages'][0]['content'].startswith(x['messages'][0]['content']+' Privately compare'))
+    y['messages'][0]['content']=x['messages'][0]['content'];self.assertEqual(p.canonical(x),p.canonical(y))
+   self.assertTrue(all(not x['fallback'] for x in seal['payload']['rows']))
+   with self.assertRaises(FileExistsError):dev.run(r,m,s,a,lock,callbacks,path)
+   with self.assertRaises(ValueError):dev.audit(path,'0'*64,out['terminal_sha256'],lock,r)
+ def test_early_cash_incumbent(self):
+  for chosen in (p.CASH,p.INCUMBENT):
+   def choose(q,pkt):
+    key=next(i for i,v in q['available'].items() if v['policy']==chosen.settings())
+    return json.dumps(dict(action='commit',key=key,claims_superior=False))
+   r,m,s,a,lock,req,calls,cb=self.exercise(choose)
+   with tempfile.TemporaryDirectory() as td:
+    path=Path(td)/'j';out=dev.run(r,m,s,a,lock,cb,path)
+    self.assertEqual(out['calls'],8)
+    self.assertTrue(all(x['attempts']==0 and x['chosen']==p.key(chosen) for x in out['seal']['payload']['rows'] if x['arm']!='C'))
+ def test_guard(self):
+  r,m,s,a,lock,req,calls,cb=self.exercise(lambda q,pkt:'{')
+  with tempfile.TemporaryDirectory() as td:
+   path=Path(td)/'j'
+   with self.assertRaisesRegex(RuntimeError,'protocol stop'):dev.run(r,m,s,a,lock,cb,path)
+   self.assertEqual(len(calls),2);self.assertEqual(json.loads(path.read_text().splitlines()[-1])['kind'],'protocol_stop')
+   with self.assertRaises(FileExistsError):dev.run(r,m,s,a,lock,cb,path)
+ def test_charged_forgery_and_cap(self):
+  def choose(q,pkt):
+   if q['response_contract']['final_only']:return json.dumps(q['response_contract']['commit_example'])
+   return json.dumps(dict(action='commit',key='unmeasured',claims_superior=False))
+  r,m,s,a,lock,req,calls,cb=self.exercise(choose)
+  with tempfile.TemporaryDirectory() as td:
+   path=Path(td)/'j';out=dev.run(r,m,s,a,lock,cb,path)
+   self.assertEqual(out['calls'],72);self.assertEqual(len(calls),72)
+   model=[x for x in out['seal']['payload']['rows'] if x['arm']!='C']
+   self.assertTrue(all(x['attempts']==8 and sum(e['receipt']['status']=='invalid' for e in x['events'])==8 for x in model))
+   dev.audit(path,out['journal_sha256'],out['terminal_sha256'],lock,r)
+ def test_inert(self):
+  lock=json.loads((ROOT/'step3-dev-lock.json').read_bytes());inert=json.loads((ROOT/'step3-dev-inert.json').read_bytes())
+  with self.assertRaisesRegex(ValueError,'owner explicit'):l.check_lock(lock,p.digest(lock),inert,lock['runtime'])
+if __name__=='__main__':unittest.main(verbosity=2)

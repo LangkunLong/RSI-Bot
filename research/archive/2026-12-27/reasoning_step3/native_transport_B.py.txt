@@ -1,0 +1,49 @@
+"""Inert OpenRouter callback factory. Caller supplies externally authorized approval and key at runtime; no key discovery/preflight on import."""
+import json
+from decimal import Decimal
+from producer import canonical,require
+from core.price_volume_model import _openrouter_route,NATIVE_TRANSPORT_POLICY
+
+def request_bytes(packet,approval):
+    return canonical({
+          "model":approval["model"],"messages":[{"role":"system","content":"The current response_contract alone defines output. Return one JSON object only. If final_only, commit only. Apply internal_only M1 principles privately: compare measured same-parent effects, check full policy and drawdown under both costs, avoid duplicates and distinguish local support from progress. Historical references are not current measurements. All legacy reporting duties are internal checks only. Never emit explanations or extra fields. Privately compare two plausible explanations, including no durable edge. Pick a legal probe whose measured result would best distinguish them; before testing, specify a measurable directional threshold against a current measured ID through the required hypothesis fields. After its receipt, reassess both explanations, update confidence, and probe again only if the expected information is worth another charged attempt. Otherwise commit a measured ID, retaining incumbent or cash if warranted. Claim superiority only when supported. Output exactly the current response_contract; all explanation and stopping reasoning remains internal."},{"role":"user","content":packet}],
+          "provider":{"only":[approval.get("endpoint", "mock")],"allow_fallbacks":False,"require_parameters":True,"max_price":{"prompt":float(approval["input_usd_per_million"]),"completion":float(approval["output_usd_per_million"]),"request":0}},
+          "response_format":{"type":"json_object"},"reasoning":{"effort":"medium","exclude":True},"max_tokens":approval["output_tokens_per_call"],"usage":{"include":True},"tools":[],"plugins":[]})
+
+def require_input_budget(packet,approval):
+    # Byte-fallback tokenizers cannot produce more text tokens than UTF-8 bytes;
+    # reserve another 4096 for provider chat template, delimiters and framing.
+    size=len(request_bytes(packet,approval))+4096
+    require(size<=approval["input_tokens_per_call"],"input budget before dispatch")
+    if "route_context" in approval:
+        require(size+approval["output_tokens_per_call"]<=approval["route_context"]<=approval["input_tokens_per_call"],"catalog context before dispatch")
+    return size
+
+def native_callback(client,approval,key,provider):
+    """Only one POST per invocation; caller's durable intent must precede invocation."""
+    if approval["model"]!="moonshotai/kimi-k3.1-pro":raise ValueError("model")
+    if not (approval["model_snapshot"]=="moonshotai/kimi-k3.1-pro-20261023" and approval["endpoint"]=="kt/mxfp4" and provider==approval["provider_name"]):raise ValueError("route")
+    def dispatch(packet):
+        require_input_budget(packet,approval)
+        response=client.post("chat/completions",headers={"Authorization":f"Bearer {key}","Content-Type":"application/json"},content=request_bytes(packet,approval))
+        response.raise_for_status()
+        return provider,response.text
+    return dispatch
+
+def attest_route(client,approval):
+    """Explicit caller-only route attestation using trusted core; no credentials on GET."""
+    r=client.get(f"models/{approval['model']}/endpoints");r.raise_for_status()
+    catalog=r.json(parse_float=Decimal)
+    provider=_openrouter_route(catalog,approval,require_zero_request_fee=True)
+    require(type(provider) is str and bool(provider.strip()),"catalog provider identity")
+    route=next(e for e in catalog["data"]["endpoints"] if e["tag"]==approval["endpoint"])
+    return {"provider_name":provider,"route_context":route["context_length"],"catalog_response_sha256":__import__("hashlib").sha256(r.content).hexdigest()}
+
+def prepare(client,approval,key):
+    attestation=attest_route(client,approval)
+    require(attestation["provider_name"]==approval["provider_name"],"provider identity")
+    return native_callback(client,approval,key,attestation["provider_name"])
+
+def client_factory(seconds):
+    import httpx
+    return httpx.Client(timeout=seconds,**NATIVE_TRANSPORT_POLICY)

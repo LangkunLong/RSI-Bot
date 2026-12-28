@@ -1,0 +1,35 @@
+import copy
+import pytest
+import continuous_entry_evaluator as e
+from retrospective_runner import choose, key, P0, compare
+from continuous_helpers import Window,_evaluate,_window_metrics,_probe_metrics,_check_carry
+from test_continuous_entry import synthetic,prefix,RULE
+def metric(cagr=0,dd=.01,n=1,opening=100000):
+ return {s:dict(status='complete',metrics=dict(cagr=cagr,max_drawdown=dd,closed_trade_count=n,initial_equity=opening)) for s in ('base','stress')}
+def test_chooser():
+ incumbent=e.PolicySpec(20,1.25,10);a=e.PolicySpec(10,1.,10);b=e.PolicySpec(10,1.25,10)
+ ref=metric(.1);inc=metric(.1);offers=[a.settings(),b.settings(),a.settings(),incumbent.settings(),P0.settings(),{'illegal':True},e.PolicySpec(30,1.,10).settings(),e.PolicySpec(30,1.25,10).settings()]
+ scores={key(a):metric(.2),key(b):metric(.2)}
+ seen=[]
+ def evaluate(p):seen.append(key(p));return scores.get(key(p),metric(.8,dd=.02))
+ chosen,result=choose(ref,incumbent,inc,offers,'S0',evaluate)
+ assert key(chosen)==min(key(a),key(b)) and len(seen)==4
+ assert [r['status'] for r in result['offers']]==['evaluated','evaluated','duplicate','duplicate','duplicate','invalid','evaluated','evaluated']
+ chosen,_=choose(ref,incumbent,metric(.2),offers,'S0',evaluate)
+ assert chosen==incumbent
+ assert compare(ref,metric(.2,n=0))['utility']==0
+ with pytest.raises(RuntimeError):compare(ref,metric(.2,opening=101))
+ with pytest.raises(RuntimeError):compare(ref,dict(base={'status':'incomplete','metrics':None},stress=ref['stress']))
+def test_sidecar_not_carried():
+ d=synthetic();days=d['sessions'];legacy=e.PolicySpec();expr=e.PolicySpec(entry_rule='expression',entry_expression=RULE)
+ old=prefix(d,203);new=prefix(d,205)
+ factual_schedule=(e.PolicyActivation(days[200],legacy),e.PolicyActivation(days[204],legacy))
+ previous=_evaluate(old,(factual_schedule[0],),days[200],days[203],True)
+ actual=_evaluate(new,factual_schedule,days[200],days[205],True)
+ w=Window(tuple(days[204:206]),'synthetic')
+ changed=_probe_metrics(new,factual_schedule,w,days[200],days[205],True,expr)
+ unchanged=_window_metrics(actual,w)
+ assert changed!=unchanged
+ assert factual_schedule[-1].policy==legacy
+ assert actual==_evaluate(new,factual_schedule,days[200],days[205],True)
+ _check_carry(previous,actual,days[203],days[204])

@@ -1,0 +1,47 @@
+"""Exact existing artificial synthetic() from composable-current-smoke test_novel.py."""
+import pandas as pd
+def synthetic(*, sweep=True, close_location=True, future_gap=0.0, no_edge=False, signal_volume=1000.0):
+    days = tuple(pd.bdate_range("2000-01-03", periods=220).strftime("%Y-%m-%d"))
+    rows = []
+    for i, day in enumerate(days):
+        spy = 100.0 + i / 10.0
+        rows.append((day, "SPY", spy, spy + 0.5, spy - 0.5, spy, 10000.0, True))
+        # Novel entry needs both a floor sweep and a high close in the day's range.
+        if 200 <= i <= 203:
+            c = 94.0 + (i - 200)
+            o, high, low, v = c, c + 1.0, c - 1.0, 1000.0
+        elif i == 204:
+            c = 97.5 if close_location else 94.0
+            o, high, low, v = 97.7, 101.0, 92.0 if sweep else 93.0, signal_volume
+        elif 205 <= i <= 215:
+            c = 98.0 if no_edge else 110.0
+            o = 98.0 + future_gap if i == 205 else c
+            high, low, v = max(c, o) + 1, min(c, o) - 1, 1000.0
+        elif i >= 216:
+            c = o = (96.0 if i == 216 else 98.0) if no_edge else 105.0
+            high, low, v = c + (2.0 if i == 216 else 1.0), c - 1.0, 1000.0
+        else:
+            c = o = 100.0
+            high, low, v = 101.0, 99.0, 1000.0
+        rows.append((day, "NEW", o, high, low, c, v, True))
+        # A legacy volume-confirmed breakout at turn one's last close.
+        if i == 203:
+            o, c, v = 20.0, 22.0, 1500.0
+        elif 204 <= i <= 214:
+            o = c = 22.2
+            v = 1000.0
+        elif i >= 215:
+            o = c = 21.5
+            v = 1000.0
+        else:
+            o = c = 20.0
+            v = 1000.0
+        rows.append((day, "OLD", o, max(o, c) + 0.5, min(o, c) - 0.5, c, v, True))
+    return {
+        "sessions": days,
+        "bars": pd.DataFrame(rows, columns=("date", "ticker", "open", "high", "low", "close", "volume", "bar_valid")),
+        "membership": pd.DataFrame([
+            {"ticker": ticker, "effective_date": days[0], "member": 1}
+            for ticker in ("NEW", "OLD")
+        ]),
+    }

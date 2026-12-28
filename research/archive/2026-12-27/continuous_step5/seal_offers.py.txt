@@ -1,0 +1,20 @@
+import hashlib,json
+from pathlib import Path
+import producer as p
+r=Path(__file__).resolve().parent
+assert hashlib.sha256((r/'base/producer.py').read_bytes()).hexdigest()=='51a5d207d76d52b285312ae89eb05b383218dabb4839745f12c647038637c652'
+# [REDACTED PRIVATE RUNTIME, INPUT, OR APPROVAL BINDING]
+master=hashlib.sha256(literal.encode()).hexdigest()
+dates=('2023-03-31','2023-06-30','2023-09-29','2023-12-29','2024-03-28','2024-06-28','2024-09-30')
+rows=[]
+for date in dates:
+ seed=int.from_bytes(hashlib.sha256((master+'|'+date).encode()).digest(),'big')
+ offers={s:[x.settings() for x in p.proposals(seed,s)] for s in ('S0','S1')}
+ assert len(offers['S0'])==len(offers['S1'])==8
+ assert offers['S1'][::2]==offers['S0'][:4]
+ assert all(x.get('entry_rule')=='expression' for x in offers['S1'][1::2])
+ rows.append(dict(cutoff=date,seed_uint256=seed,offers=offers))
+out=dict(schema='continuous-s0-s1-development-offers-v1',master_literal=literal,master_sha256=master,producer_source_sha256='51a5d207d76d52b285312ae89eb05b383218dabb4839745f12c647038637c652',rows=rows,history_scored=False)
+raw=p.canonical(out)
+with (r/'sealed-continuous-development-offers.json').open('xb') as f:f.write(raw)
+print('master',master,'offers',hashlib.sha256(raw).hexdigest(),'offers count',len(rows)*2*8)

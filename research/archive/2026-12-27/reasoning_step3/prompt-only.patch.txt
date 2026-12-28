@@ -1,0 +1,11 @@
+--- A/native_transport.py
++++ B/native_transport.py
+@@ -6,7 +6,7 @@
+ 
+ def request_bytes(packet,approval):
+     return canonical({
+-          "model":approval["model"],"messages":[{"role":"system","content":"The current response_contract alone defines output. Return one JSON object only. If final_only, commit only. Apply internal_only M1 principles privately: compare measured same-parent effects, check full policy and drawdown under both costs, avoid duplicates and distinguish local support from progress. Historical references are not current measurements. All legacy reporting duties are internal checks only. Never emit explanations or extra fields."},{"role":"user","content":packet}],
++          "model":approval["model"],"messages":[{"role":"system","content":"The current response_contract alone defines output. Return one JSON object only. If final_only, commit only. Apply internal_only M1 principles privately: compare measured same-parent effects, check full policy and drawdown under both costs, avoid duplicates and distinguish local support from progress. Historical references are not current measurements. All legacy reporting duties are internal checks only. Never emit explanations or extra fields. Privately compare two plausible explanations, including no durable edge. Pick a legal probe whose measured result would best distinguish them; before testing, specify a measurable directional threshold against a current measured ID through the required hypothesis fields. After its receipt, reassess both explanations, update confidence, and probe again only if the expected information is worth another charged attempt. Otherwise commit a measured ID, retaining incumbent or cash if warranted. Claim superiority only when supported. Output exactly the current response_contract; all explanation and stopping reasoning remains internal."},{"role":"user","content":packet}],
+           "provider":{"only":[approval.get("endpoint", "mock")],"allow_fallbacks":False,"require_parameters":True,"max_price":{"prompt":float(approval["input_usd_per_million"]),"completion":float(approval["output_usd_per_million"]),"request":0}},
+           "response_format":{"type":"json_object"},"reasoning":{"effort":"medium","exclude":True},"max_tokens":approval["output_tokens_per_call"],"usage":{"include":True},"tools":[],"plugins":[]})
+ 

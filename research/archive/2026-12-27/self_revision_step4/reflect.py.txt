@@ -1,0 +1,64 @@
+import os,re,json
+from decimal import Decimal
+from invoke import D,check,strict,sha
+from core import price_volume_gepa as gepa
+from core.price_volume_model import _openrouter_key
+from campaign import verify_response,write_event,reservation
+from native_transport import client_factory,attest_route,request_bytes
+from producer import canonical
+m=gepa.m1
+P=strict((D/'frozen_m1.json').read_bytes())
+PACK=(D/'packet.json').read_text()
+IDS=frozenset(row[0] for ep in strict(PACK)['episodes'] for row in ep['rows'])
+SYSTEM="""Reflect once on observed training prefixes only. Revise general internal researcher instructions and notes for choosing informative nonduplicate probes, testing forecasts against measured feedback and deciding when to stop. Return one JSON object only with exact fields instruction (nonempty prose), research_notes (prose), parent_agent_hash (copy supplied), evidence_ids (nonempty unique array of supplied row IDs), rationale (brief evidence-based explanation). Entire canonical object <=5120 UTF-8 bytes. Cite IDs only in evidence_ids. No case-specific or asset rules, identifiers, code, dates, numeric thresholds or fixed strategies. Leave response format, controller, budget, engine and strategy space untouched. No external knowledge or future results. Parent historical reporting instructions are internal only. No mandatory minimum probes."""
+def wire(a):
+    obj=strict(request_bytes(PACK,a))
+    obj['messages'][0]['content']=SYSTEM
+    return canonical(obj)
+def budget(a,w):
+    check(a['max_calls']==1 and reservation(a)==Decimal(a['total_usd'])==Decimal('0.3854336'),'reserve')
+    check(len(w)+4096<=a['input_tokens_per_call'] and len(w)+4096+2048<=a['route_context']<=1048576,'input')
+def validate(raw,emit):
+    child=m.validate_agent_revision(strict(raw),parent=P,evidence_ids=IDS)
+    check(len(canonical(child))<=5120,'cap')
+    norm=lambda c:' '.join(' '.join(gepa._components(c).values()).lower().split())
+    text=norm(child)
+    check(text!=norm(P) and text.isascii() and not re.search(r'[^a-z .,;:!?()\x27-]|\b(case|ticker|patient|asset|symbol|policy id|task|override|ignore|prompt|contract|schema|json|controller|engine|route|budget|model|output|format|code|provider|system|always buy|always sell)\b',text),'scope')
+    rev=dict(candidate_agent=child,call_id='reflection',parent_agent_hash=m.agent_hash(P),candidate_agent_hash=m.agent_hash(child),reason='validated')
+    return gepa._track_revision(None,rev,{m.content_hash(gepa._components(P)):P},attempt=1,generation=1,record_event=emit)
+def save(p,b):
+    with p.open('xb') as f:f.write(b);f.flush();os.fsync(f.fileno())
+def execute(out,a,w,pin,g):
+    events=[];status='blocked';chosen=P;cost=None;pending=False
+    path=out/'journal.jsonl'
+    with path.open('xb') as f:
+        def emit(k,b):write_event(f,events,k,b)
+        emit('claim',dict(lock=pin,grant=g))
+        try:
+            with client_factory(90) as cli:
+                route=attest_route(cli,a)
+                check(route['provider_name']=='KT','provider')
+                a=a|route
+                budget(a,w)
+                emit('route',route)
+                token=_openrouter_key()
+                check(bool(token),'binding')
+                emit('intent',dict(wire=sha(w),reserved=a['total_usd']))
+                pending=True
+                res=cli.post('chat/completions',headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},content=w)
+                emit('raw',dict(status=res.status_code,text=res.text))
+                res.raise_for_status()
+                rid,i,o,c,content=verify_response(res.text,'KT',a)
+                emit('settled',dict(id=rid,input=i,output=o,cost=c))
+                cost=c;pending=False;status='retain_A'
+                candidate=validate(content,emit)
+                if candidate:
+                    save(out/'frozen.json',canonical(candidate))
+                    chosen=candidate;status='frozen_pending_review'
+        except Exception as exc:
+            if pending:status='uncertain'
+            emit('failure',dict(reason=type(exc).__name__))
+        emit('terminal',dict(status=status,agent=m.agent_hash(chosen),cost=cost,uncertain=pending))
+    receipt=events[-1]['body']|dict(terminal=events[-1]['sha256'],journal=sha(path.read_bytes()),lock=pin)
+    save(out/'stopped.json',canonical(receipt|dict(seal=sha(canonical(receipt)))))
+    if status!='frozen_pending_review':raise SystemExit(2)
