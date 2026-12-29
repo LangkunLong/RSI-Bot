@@ -119,6 +119,10 @@ The deterministic measurement engine, underlying data, active objective/fitness 
 | Independently validated paper-trading integration | Planned; separately authorized |
 | Reusable autonomous systems optimization framework | Planned after end-to-end evidence; second non-trading test environment where justified |
 
+## Integrated recurrent learning evaluation
+
+The [offline recurrent research and evaluation implementation](docs/current-research/recurrent-learning-evaluator.md) attaches independent per-path and paired assessments to the actual replay loop. The completed matched synthetic study is inconclusive for researcher improvement; the original researcher remains retained. Public reproducibility uses distinct synthetic fixtures only, with no new paid provider or deployment authority.
+
 ## Next step: test how much research the agent needs
 
 The historical researcher can already retain or change strategy. The next offline

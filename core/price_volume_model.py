@@ -169,6 +169,11 @@ def _openrouter_route(
 def _openrouter_schema(request: dict[str, Any]) -> dict[str, Any]:
     from core.price_volume_agents import CONTINUOUS_NATIVE_OPTIONAL_PHASE, _worker_schema_for_request
 
+    if request.get("mode") == "method-memory-native/v1":
+        from core.method_revision_native import schema_for
+
+        return schema_for(request)
+
     schema = deepcopy(_worker_schema_for_request(request))
     fields = schema["properties"]
     for key in ("parent_policy_hash", "parent_agent_hash", "context_sha256"):
@@ -237,6 +242,13 @@ def prepare_native_openrouter(
     plan_sha256: str, reasoning_effort: str,
 ):
     """Attest the route before any paid intent; hold the same client for POST."""
+    with _prepare_scoped(approval,agent=agent,request=request,call_id=call_id,source=source,
+                         plan_sha256=plan_sha256,reasoning_effort=reasoning_effort) as prepared:
+        yield prepared
+
+
+@contextmanager
+def _prepare_scoped(approval, *,agent,request,call_id,source,plan_sha256,reasoning_effort,scope=None):
     import httpx
 
     from core.price_volume_agents import CampaignBlocked, content_hash
@@ -253,7 +265,13 @@ def prepare_native_openrouter(
                     reasoning_effort=reasoning_effort,
                 )
                 stage = "key_presence"
-                key = _openrouter_key()
+                options = {}
+                if scope is not None:
+                    from core.recurrent_stage import Boundary
+                    if type(scope) is not Boundary:
+                        raise ValueError("invalid stage")
+                    options = scope.options(dispatch_sha256,approval)
+                key = "" if "transport" in options else _openrouter_key()
                 stage, method = "catalog", "GET"
                 if approval.get("provider") != "openrouter" or not re.fullmatch(
                     r"[a-z0-9.-]+/[a-z0-9.-]+", approval["model"]
@@ -261,7 +279,7 @@ def prepare_native_openrouter(
                     raise ValueError("invalid approved catalog model")
                 # Keep TLS and redirect checks enabled; only the managed environment
                 # supplies its approved proxy/CA settings. No credentials on GET.
-                client = httpx.AsyncClient(timeout=seconds, **NATIVE_TRANSPORT_POLICY)
+                client = httpx.AsyncClient(timeout=seconds, **options, **NATIVE_TRANSPORT_POLICY)
 
                 async def attest():
                     catalog = await client.get(f"models/{approval['model']}/endpoints")
@@ -320,6 +338,65 @@ def _strict_optional_json(content: str) -> Any:
 
 def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     """Make one tool-free request on an exact OpenRouter route with no paid fallback."""
+    return _invoke_shared(agent, request, runtime=runtime, worker_dir=worker_dir)
+
+
+def _shared_payload(agent, request, approval, reasoning_effort, *, revision):
+    from core.price_volume_agents import canonical_json_bytes as _canonical_json_bytes
+
+    _typed_system = None
+    if request.get("mode") == "method-memory-native/v1":
+        if not revision:
+            raise ValueError("typed revision requires the native recurrent author")
+        from core.method_revision_native import SYSTEM
+
+        _typed_system = SYSTEM
+    return {
+        "model": approval["model"],
+        "messages": [
+            {
+                "role": "system",
+                "content": (_typed_system if _typed_system is not None else
+                                "Return only the revision object with instruction, research_notes, "
+                            "parent_agent_hash, evidence_ids and rationale. Use only the supplied "
+                            "development evidence and follow the supplied schema."
+                            if revision is not None else
+                    "Act as a trading-strategy researcher. Apply the supplied agent instruction "
+                    "and notes to the request. Follow the fixed experiment contract and response "
+                    "schema. Return a single structured response using only the supplied evidence. "
+                    "Set prior_verdict to JSON null unless sequential_feedback supplies a verdict, "
+                    "in which case copy that verdict and cite its evidence_id. Write CAGR and "
+                    "drawdown thresholds as fractions, where 0.01 means one percentage point. "
+                    "Use only reported figures and describe untested mechanisms as hypotheses."
+                ),
+            },
+            {
+                "role": "user",
+                "content": _canonical_json_bytes({"agent": agent, "request": request}).decode("utf-8"),
+            },
+        ],
+        "provider": {
+            "only": [approval["endpoint"]],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+            "max_price": {
+                "prompt": float(approval["input_usd_per_million"]),
+                "completion": float(approval["output_usd_per_million"]),
+                "request": 0,
+            },
+        },
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "m1_research_response", "strict": True, "schema": _openrouter_schema(request),
+        }},
+        "reasoning": {"effort": reasoning_effort, "exclude": True},
+        "max_tokens": approval["output_tokens_per_call"],
+        "usage": {"include": True},
+        "tools": [],
+        "plugins": [],
+    }
+
+
+def _invoke_shared(agent, request, *, runtime, worker_dir, revision=None):
     import httpx
 
     from core.price_volume_agents import (
@@ -340,6 +417,18 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     native_phase = isinstance(phase, str) and phase in {
         "continuous_probe", "continuous_commit", CONTINUOUS_NATIVE_OPTIONAL_PHASE,
     }
+    if revision is not None:
+        from core.revision_adapter import RevisionToken
+        from core.recurrent_stage import Boundary
+        if type(revision) not in (RevisionToken, Boundary):
+            raise ValueError("missing revision capability")
+        revision.check(agent, request, runtime)
+        native_phase = phase == "self_revision"
+    if isinstance(request, dict) and request.get("mode") == "method-memory-native/v1":
+        from core.recurrent_stage import Boundary
+
+        if type(revision) is not Boundary or revision.plan.get("purpose") != request["mode"] or phase != "self_revision":
+            raise ValueError("missing typed revision stage")
     native_context = any(key in runtime for key in (
         "native_transport", "native_call_id", "native_source", "native_plan_sha256",
     ))
@@ -351,6 +440,8 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
         type(remaining_probes) is int and remaining_probes == 0
     )
 
+    if revision is not None:
+        optional_decision = True  # same strict duplicate/nonfinite parser
     prepared = runtime.get("native_transport") if native else None
     stage, method = "pre_post", "none"
 
@@ -360,48 +451,11 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
         response = await client.post(
             "chat/completions",
             headers={"Authorization": f"Bearer {key}"},
-            json={
-                "model": approval["model"],
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Act as a trading-strategy researcher. Apply the supplied agent instruction "
-                            "and notes to the request. Follow the fixed experiment contract and response "
-                            "schema. Return a single structured response using only the supplied evidence. "
-                            "Set prior_verdict to JSON null unless sequential_feedback supplies a verdict, "
-                            "in which case copy that verdict and cite its evidence_id. Write CAGR and "
-                            "drawdown thresholds as fractions, where 0.01 means one percentage point. "
-                            "Use only reported figures and describe untested mechanisms as hypotheses."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": canonical_json_bytes({"agent": agent, "request": request}).decode("utf-8"),
-                    },
-                ],
-                "provider": {
-                    "only": [approval["endpoint"]],
-                    "allow_fallbacks": False,
-                    "require_parameters": True,
-                    "max_price": {
-                        "prompt": float(approval["input_usd_per_million"]),
-                        "completion": float(approval["output_usd_per_million"]),
-                        "request": 0,
-                    },
-                },
-                "response_format": {"type": "json_schema", "json_schema": {
-                    "name": "m1_research_response", "strict": True, "schema": _openrouter_schema(request),
-                }},
-                "reasoning": {"effort": runtime["reasoning_effort"], "exclude": True},
-                "max_tokens": approval["output_tokens_per_call"],
-                "usage": {"include": True},
-                "tools": [],
-                "plugins": [],
-            },
+            json=_shared_payload(agent, request, approval, runtime["reasoning_effort"], revision=revision),
         )
         response.raise_for_status()
-        payload = response.json()
+        payload = (_strict_optional_json(response.content) if revision is not None or
+                   (native and runtime.get("recurrent_stage") is True) else response.json())
         result = {
             "status": "worker_failed", "usage": None,
             "provider_response_id": payload.get("id"), "provider": payload.get("provider"),

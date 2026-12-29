@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 from core import price_volume_agents as m1
+from core.selection import composable_continuous as cmp
 from core.price_volume_episodes import ResearcherArtifact
 from core.price_volume_model import budget_reservation
 from core.price_volume_research import (
@@ -46,8 +47,11 @@ SCENARIOS = (BASE_COST_SCENARIO, STRESS_COST_SCENARIO)
 MAX_DECISIONS = 8
 _MAX_PROBE_ATTEMPTS = 2
 _OPTIONAL_FIXTURE_MODE = "offline_optional_fixture/v2"
+_COMPOSABLE_FIXTURE_MODE = "offline_composable_fixture/v1"
 NATIVE_OPTIONAL_MODE = "native_optional_development_replay/v2"
 NATIVE_RECOVERY_MODE = "native_optional_development_replay/v3"
+NATIVE_COMPOSABLE_MODE = "native_composable_development_replay/v1"
+NATIVE_MATCHED_CONTROL_MODE = "native_composable_matched_control/v1"
 RECOVERY_POLICY = {"max_calls_per_decision": 3, "max_corrections_per_decision": 1,
                    "invalid_commitment_fallback": "carry_forward"}
 _CORRECTION_REASON_CHARS = 128
@@ -126,6 +130,19 @@ def plan_optional_replay(
     plan = _plan(warmup, windows, researcher)
     plan["mode"] = _OPTIONAL_FIXTURE_MODE
     plan["max_probe_attempts_per_decision"] = plan.pop("probes_per_decision")
+    return {**plan, "plan_sha256": m1.content_hash(plan)}
+
+
+def plan_composable_replay(warmup, windows, researcher):
+    plan = _plan(warmup, windows, researcher)
+    plan["mode"] = _COMPOSABLE_FIXTURE_MODE
+    plan["strategy_space"] = cmp.SPACE
+    plan["max_probe_attempts_per_decision"] = plan.pop("probes_per_decision")
+    plan["commitment_recovery"] = RECOVERY_POLICY.copy()
+    core = Path(__file__).resolve().parents[1]
+    plan["source_hashes"].update({
+        name: m1.file_hash(core / name) for name in ("entry_expression.py", "selection/composable_continuous.py")
+    })
     return {**plan, "plan_sha256": m1.content_hash(plan)}
 
 
@@ -255,11 +272,14 @@ def _paid_journal(output: Path, plan: dict[str, Any]):
 class _Tape:
     """Verify old events in chronological order, appending only at the tail."""
 
-    def __init__(self, journal: m1.CampaignJournal, approval=None, before_dispatch=None, mark_paid_intent=None):
+    def __init__(self, journal: m1.CampaignJournal, approval=None, before_dispatch=None, mark_paid_intent=None,
+                 strategy_space=None, matched_evidence_bytes=None):
         self.journal = journal
         self.approval = approval
         self.before_dispatch = before_dispatch
         self.mark_paid_intent = mark_paid_intent
+        self.strategy_space = strategy_space
+        self.matched_evidence_bytes = matched_evidence_bytes
         self.dispatches = 0
         self.provider_ids: set[str] = set()
         self.dated_responses = 0
@@ -290,6 +310,8 @@ class _Tape:
         self, call_id: str, request: dict[str, Any], agent: dict[str, Any],
         worker: Callable[..., dict[str, Any]], limit: int, scratch: Path,
     ) -> dict[str, Any]:
+        if request.get("strategy_space") != self.strategy_space or request.get("matched_evidence_bytes") != self.matched_evidence_bytes:
+            raise m1.CampaignBlocked("request strategy space does not match locked plan")
         identity = {"call_id": call_id, "request_sha256": m1.content_hash(request)}
         runtime = _FIXTURE_RUNTIME
         budget = None
@@ -343,6 +365,8 @@ class _Tape:
                 **runtime, "worker_dir_factory": lambda: mkdtemp(dir=scratch),
                 **({"approval": self.approval, "native_call_id": call_id} if self.approval is not None else {}),
                 "cleanup_worker_dirs": True,
+                **({"strategy_space": self.strategy_space} if self.strategy_space is not None else {}),
+                **({"matched_evidence_bytes": self.matched_evidence_bytes} if self.matched_evidence_bytes is not None else {}),
             },
             comparison_limit=limit,
             before_dispatch=(
@@ -554,7 +578,7 @@ def _request(
     phase: str, turn: int, settled: dict[str, Any], history: list[dict[str, Any]],
     incumbent: PolicySpec, probes: list[dict[str, Any]], slot: int | None = None,
     *, incumbent_entries_enabled: bool, agent: dict[str, Any], optional_probes: bool = False,
-    recover_commitments: bool = False,
+    recover_commitments: bool = False, composable: bool = False, matched: bool = False,
 ) -> dict[str, Any]:
     # No plan digest, future calendar, filenames, data/availability counts or
     # results from unrevealed windows ever enter the research worker request.
@@ -626,6 +650,12 @@ def _request(
         "allowed_changes": {k: list(v) for k, v in m1.STRATEGY_GRAMMAR.items()},
     }
 
+    if matched:
+        fields["matched_evidence_bytes"] = cmp.MATCHED_BASE_BYTES
+    if composable:
+        fields["strategy_space"] = cmp.SPACE
+        fields["composable_entry"] = cmp.vocabulary()
+        fields["instruction"] += cmp.GRAMMAR_TEXT
     if optional_probes:
         if "matched_entry_feedback" in settled:
             fields["diagnostic_scope"] += (
@@ -689,7 +719,8 @@ def _request(
             candidates.append(_correction_request(request, f"window:{turn}:decision:{slot}",
                                                   "x" * _CORRECTION_REASON_CHARS))
         return all(
-            len(m1.canonical_json_bytes({"agent": agent, "request": candidate})) <= m1.MAX_REQUEST_BYTES
+            (cmp.request_fits(agent, candidate) if composable else cmp.matched_control_fits(agent, candidate) if matched else
+             len(m1.canonical_json_bytes({"agent": agent, "request": candidate})) <= m1.MAX_REQUEST_BYTES)
             for candidate in candidates
         )
 
@@ -728,14 +759,16 @@ def _choice(raw: object, request: dict[str, Any], probes: list[dict[str, Any]]) 
         raise m1.InvalidWorkerOutput("choice cites evidence outside the revealed decision context")
     action, key = raw["action"], raw["policy_hash"]
     incumbent_hash = request["incumbent_policy_hash"]
-    incumbent = PolicySpec(**request["measured_policies"][incumbent_hash])
+    incumbent = (cmp.decode(request["measured_policies"][incumbent_hash], incumbent_hash)
+                 if request.get("strategy_space") == cmp.SPACE else PolicySpec(**request["measured_policies"][incumbent_hash]))
     chosen = None
     if (action == "KEEP" and key == incumbent_hash) or (action == "ABSTAIN" and key is None):
         chosen = incumbent
     elif action == "ADOPT":
         for probe in probes:
             if probe.get("policy_hash") == key and probe.get("eligible") and probe["evidence_id"] in evidence:
-                chosen = PolicySpec(**probe["policy"])
+                chosen = (cmp.decode(probe["policy"], key) if request.get("strategy_space") == cmp.SPACE
+                          else PolicySpec(**probe["policy"]))
                 break
     if chosen is None:
         raise m1.InvalidWorkerOutput("choice is not a keep, abstention, or cited eligible measured policy")
@@ -765,6 +798,14 @@ def run_optional_replay(
 ) -> dict[str, Any]:
     """Exercise optional stopping with a scripted fixture, never a native paid worker."""
     plan = plan_optional_replay(warmup, windows, researcher)
+    return _run_locked(output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, fixture_worker, scratch)
+
+
+def run_composable_replay(
+    output: Path, *, warmup, windows, researcher, approved_plan_sha256, reveal, fixture_worker, scratch: Path,
+):
+    """Offline scripted experiment only, with native-shaped responses and recovery emulation."""
+    plan = plan_composable_replay(warmup, windows, researcher)
     return _run_locked(output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, fixture_worker, scratch)
 
 
@@ -800,13 +841,24 @@ def _run_locked(
     output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, worker, scratch,
     approval=None, before_dispatch=None,
 ):
-    if plan.get("mode") == _OPTIONAL_FIXTURE_MODE and (approval is not None or before_dispatch is not None):
+    if plan.get("mode") in (_OPTIONAL_FIXTURE_MODE, _COMPOSABLE_FIXTURE_MODE) and (approval is not None or before_dispatch is not None):
         raise m1.CampaignBlocked("optional probes are an offline fixture only")
-    if plan.get("mode") in (NATIVE_OPTIONAL_MODE, NATIVE_RECOVERY_MODE) and (
+    if plan.get("mode") in (_COMPOSABLE_FIXTURE_MODE, NATIVE_COMPOSABLE_MODE) and (
+        plan.get("strategy_space") != cmp.SPACE or plan.get("commitment_recovery") != RECOVERY_POLICY
+    ):
+        raise m1.CampaignBlocked("invalid composable plan")
+    if plan.get("mode") not in (_COMPOSABLE_FIXTURE_MODE, NATIVE_COMPOSABLE_MODE) and "strategy_space" in plan:
+        raise m1.CampaignBlocked("composable marker on legacy plan")
+    if plan.get("mode") == NATIVE_COMPOSABLE_MODE and plan.get("grammar_request_bytes") != cmp.EXTRA_GRAMMAR_BYTES:
+        raise m1.CampaignBlocked("missing locked composable grammar limit")
+    matched = plan.get("mode") in (NATIVE_MATCHED_CONTROL_MODE, NATIVE_COMPOSABLE_MODE)
+    if matched != ("matched_evidence_bytes" in plan) or (matched and plan["matched_evidence_bytes"] != cmp.MATCHED_BASE_BYTES):
+        raise m1.CampaignBlocked("invalid matched evidence allowance")
+    if plan.get("mode") in (NATIVE_OPTIONAL_MODE, NATIVE_RECOVERY_MODE, NATIVE_MATCHED_CONTROL_MODE, NATIVE_COMPOSABLE_MODE) and (
         approval is None or plan.get("approval") != approval or before_dispatch is None
     ):
         raise m1.CampaignBlocked("native optional replay requires its locked approval and preflight")
-    if plan.get("mode") == NATIVE_RECOVERY_MODE and plan.get("commitment_recovery") != RECOVERY_POLICY:
+    if plan.get("mode") in (NATIVE_RECOVERY_MODE, NATIVE_MATCHED_CONTROL_MODE, NATIVE_COMPOSABLE_MODE) and plan.get("commitment_recovery") != RECOVERY_POLICY:
         raise m1.CampaignBlocked("native recovery requires the locked correction and fallback policy")
     if approved_plan_sha256 != plan["plan_sha256"]:
         raise m1.CampaignBlocked("continuous replay plan differs from the approved digest")
@@ -816,7 +868,7 @@ def _run_locked(
     if not scratch.is_dir() or scratch.is_relative_to(output) or output.is_relative_to(scratch):
         raise ValueError("use an existing, separate disposable scratch directory")
     def replay(journal, identity, mark_paid_intent=None):
-        tape = _Tape(journal, approval, before_dispatch, mark_paid_intent)
+        tape = _Tape(journal, approval, before_dispatch, mark_paid_intent, plan.get("strategy_space"), plan.get("matched_evidence_bytes"))
         observed = tape.consume("campaign_started")
         if (
             observed.get("schema_version") != 1
@@ -870,7 +922,9 @@ def _choose_with_recovery(
 
 
 def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
-    recovery = plan["mode"] == NATIVE_RECOVERY_MODE
+    composable = plan["mode"] in (_COMPOSABLE_FIXTURE_MODE, NATIVE_COMPOSABLE_MODE)
+    matched = plan["mode"] in (NATIVE_MATCHED_CONTROL_MODE, NATIVE_COMPOSABLE_MODE)
+    recovery = plan["mode"] == NATIVE_RECOVERY_MODE or composable or matched
     native_optional = recovery or plan["mode"] == NATIVE_OPTIONAL_MODE
     optional = native_optional or plan["mode"] == _OPTIONAL_FIXTURE_MODE
     start = windows[0].sessions[0]
@@ -950,6 +1004,26 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             **settled, "input_prefix_sha256": window.prefix_sha256,
             "account_sha256": m1.content_hash(results), "p0_sha256": m1.content_hash(control),
         }
+        if (composable or matched) and index:
+            if entry_alternative is None:
+                raise m1.CampaignBlocked("missing assessor entry toggle")
+            assessor_continue = _evaluate(data, prior_schedule, start, end, intermediate)
+            if not _complete(assessor_continue):
+                raise m1.CampaignBlocked("incomplete assessor continuation")
+            _check_carry(previous, assessor_continue, windows[index - 1].sessions[-1], window.sessions[0])
+            outcomes = {"candidate": results, "continue": assessor_continue, "entry_toggle": alternate}
+            tape.record("composable_assessor_receipt", {
+                "window": index, "start": window.sessions[0], "end": end, "input_prefix_sha256": window.prefix_sha256,
+                "opening_account_sha256": {s: m1.content_hash(previous[s]) for s in previous},
+                "opening_pending_sha256": {s: m1.content_hash(previous[s]["pending_intents"]) for s in previous},
+                "candidate_policy_hash": m1.policy_hash(active.policy),
+                "incumbent_policy_hash": m1.policy_hash(prior_schedule[-1].policy),
+                "candidate_entries_enabled": active.allow_entries,
+                "incumbent_entries_enabled": prior_schedule[-1].allow_entries,
+                "decision_sha256": None if settled_commitment is None else m1.content_hash(settled_commitment),
+                "outcomes": {role: {"scenario_account_sha256": {s: m1.content_hash(v) for s, v in outcome.items()},
+                                    "metrics": _window_metrics(outcome, window)} for role, outcome in outcomes.items()},
+            })
         tape.record("continuous_settled", receipt)
         if settled_commitment is not None:
             committed = settled_commitment
@@ -978,7 +1052,7 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                 probe_phase,
                 index, settled, history, incumbent, probes, slot,
                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
-                recover_commitments=recovery,
+                recover_commitments=recovery, composable=composable, matched=matched,
             )
             used = slot
             call_id = f"window:{index}:decision:{slot}" if optional else evidence_id
@@ -1004,8 +1078,10 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                     tape.record("continuous_probe", probe)
                     probes.append(probe)
                     continue
-            parents = {key: PolicySpec(**policy) for key, policy in request["measured_policies"].items()}
-            parent, candidate, reason = m1._resolve_sequential_action(raw, request, parents)
+            parents = {key: (cmp.decode(policy, key) if composable else PolicySpec(**policy))
+                       for key, policy in request["measured_policies"].items()}
+            parent, candidate, reason = (cmp.resolve(raw, request, parents) if composable
+                                         else m1._resolve_sequential_action(raw, request, parents))
             probe = {"evidence_id": evidence_id, "status": "invalid", "reason": reason}
             if candidate is not None:
                 key = m1.policy_hash(candidate)
@@ -1028,7 +1104,9 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
                         "evidence_id": evidence_id, "status": "measured", "policy_hash": key,
                         "parent_policy_hash": m1.policy_hash(parent), "policy": candidate.settings(),
                         "reason": score["reason"], "metrics": candidate_metrics,
-                        "change": {"field": field, "from": parent.settings()[field], "to": candidate.settings()[field]},
+                        "change": {"field": field,
+                                   "from": parent.settings().get(field) if composable else parent.settings()[field],
+                                   "to": candidate.settings().get(field) if composable else candidate.settings()[field]},
                         "prediction": raw["prediction"],
                         "eligible": score["reason"] == "eligible",
                         "hypothesis_outcome": m1._hypothesis_outcome(
@@ -1042,7 +1120,7 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             request = _request(
                 "continuous_commit", index, settled, history, incumbent, probes,
                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
-                recover_commitments=recovery,
+                recover_commitments=recovery, composable=composable, matched=matched,
             )
             used = _MAX_PROBE_ATTEMPTS + 1
             call_id = f"window:{index}:choice"
