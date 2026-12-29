@@ -1,0 +1,115 @@
+import hashlib,json,sys,zipfile,platform,sqlite3
+from pathlib import Path
+from copy import deepcopy
+from core.selection import continuous as c
+from core import price_volume_agents as m1
+from core.price_volume_research import (prepare_research_prefix,load_existing_data,PolicySpec,PolicyActivation,research_utility)
+
+def require(ok,code):
+    if not ok: raise ValueError(code)
+def file_hash(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def source_hash(z): return hashlib.sha256(z.read('entry-v2.zip')).hexdigest()
+def main(archive,corpus,scratch,count):
+    arm=archive.stem.removeprefix('origin-v2-')
+    known={'1A':'2b72c4b45f2513a63fb542546bb2f6abbf90bdc01bdee9d5e5ddd361ba458cf1','1B':'c5c5f9224b9a1a157f5502a7f9420405040d4158b45d70114338b81227bc8149','2B':'1b33aa466e62fc56979164baf0727bea23b9913c44c6481cf17e4ac159b89a33','2A':'874e911b022d891f3fed4e233d826e439cdd3f5ae5a929bebfe24c52d9e6febf'}
+    require(file_hash(archive)==known[arm],'archive identity')
+    with zipfile.ZipFile(archive) as z:
+        require(source_hash(z)=='a5bc57b5f96c0abfec6f24fa92f63abc2754f233770942240f96c44778b16501','source archive identity')
+        p=json.loads(z.read(arm+'.json')); r=json.loads(z.read(arm+'-result.json'))
+    require(m1.content_hash({k:v for k,v in p.items() if k!='plan_sha256'})==p['plan_sha256']==r['plan_sha256'],'plan digest')
+    require(1<=count<=len(p['windows']),'count')
+    corpus=corpus.resolve(strict=True); scratch=scratch.resolve()
+    require(not scratch.exists() and not scratch.is_relative_to(corpus) and not corpus.is_relative_to(scratch),'new scratch outside corpus')
+    require(all(file_hash(corpus/name)==expected for name,expected in p['custody']['corpus'].items()),'corpus hashes')
+    windows=tuple(c.Window(tuple(x['sessions']),x['prefix_sha256']) for x in p['windows'])
+    schedule=(PolicyActivation(windows[0].sessions[0],c.P0),); fixed=schedule
+    commits={x['as_of']:x for x in r['commitments']}; carries={x['as_of']:x for x in r['carry_forwards']}
+    require(len(commits)==len(r['commitments']) and len(carries)==len(r['carry_forwards']) and not set(commits)&set(carries),'ambiguous decision ledger')
+    prev=None; report=[]
+    for n,window in enumerate(windows[:count]):
+        end=window.sessions[-1]; opening=window.sessions[0]; earlier=schedule
+        if n:
+            prior_date=windows[n-1].sessions[-1]; decision=commits.get(prior_date)
+            if decision:
+                require(decision['activation']==opening,'activation mismatch')
+                require(decision['after_settlement_sha256']==m1.content_hash(r['settlements'][n-1]),'decision receipt binding')
+                schedule=(*schedule,PolicyActivation(opening,PolicySpec(**decision['policy']),allow_entries=decision['choice']['action']!='ABSTAIN'))
+            else:
+                carry=carries[prior_date]
+                incumbent=earlier[-1]
+                require(carry['activation']==opening and carry['as_of']==prior_date and carry['after_settlement_sha256']==m1.content_hash(r['settlements'][n-1]) and PolicySpec(**carry['policy'])==incumbent.policy and carry['entries_enabled']==incumbent.allow_entries,'carry identity')
+                schedule=(*schedule,PolicyActivation(opening,incumbent.policy,allow_entries=incumbent.allow_entries))
+        # Distinct cross-runtime diagnostic: storage differences alone are not original receipt admission.
+        prefix=scratch/end
+        prepare_research_prefix(corpus,prefix,end=end,retrospective_smoke=True)
+        files={name:file_hash(prefix/name) for name in p['custody']['prefixes'][n]['files']}
+        print(json.dumps({'prefix':end,'file_hashes':files,'expected_match':files==p['custody']['prefixes'][n]['files']}),flush=True)
+        expected=p['custody']['prefixes'][n]['files']
+        storage={'pit_bundle.sqlite3','bundle_manifest.json'}
+        require(set(files)==set(expected) and all(files[name]==expected[name] for name in files.keys()-storage),'non-storage input hash mismatch')
+        manifest=json.loads((prefix/'bundle_manifest.json').read_bytes())
+        require(manifest['bundle_sha256']==files['pit_bundle.sqlite3'],'new manifest/database mismatch')
+        projected_manifest={**manifest,'bundle_sha256':expected['pit_bundle.sqlite3']}
+        projected_manifest_sha=hashlib.sha256((json.dumps(projected_manifest,sort_keys=True)+'\n').encode()).hexdigest()
+        require(projected_manifest_sha==expected['bundle_manifest.json'],'manifest projection mismatch')
+        print(json.dumps({'prefix':end,'archived_hashes':expected,'current_hashes':files,'manifest_projection_sha256':projected_manifest_sha,'byte_match':files==expected,'cross_runtime_diagnostic_only':True}),flush=True)
+        data=load_existing_data(prefix)
+        require(data['input_hashes']==files,'loaded file hashes')
+        require(data['metadata']['data_cutoff']==end and data['metadata']['bundle_kind']=='price_volume_chronological_prefix_v1' and data['metadata']['universe_selection']=='full_period_coverage','prefix metadata')
+        c._prefix(data,tuple(p['warmup'])+tuple(day for w in windows[:n+1] for day in w.sessions),windows[:n+1])
+        old_end=windows[n-1].sessions[-1] if n else None
+        intermediate=n+1<len(windows)
+        cache={}
+        def assess(path):
+            key=m1.content_hash([{'session':x.session,'policy':x.policy.settings(),'allow_entries':x.allow_entries} for x in path])
+            if key not in cache: cache[key]=c._evaluate(data,path,windows[0].sessions[0],end,intermediate)
+            out=cache[key]; require(c._complete(out),'incomplete replay')
+            return out
+        actual=assess(schedule); p0=assess(fixed); original=r['settlements'][n]
+        measured=c._window_metrics(actual,window)
+        def projected_hash(raw):
+            projection=deepcopy(raw)
+            require(set(projection)=={'base','stress'},'scenario set')
+            for row in projection.values():
+                require(row['input_hashes']==files,'raw result input identity')
+                for name in storage:
+                    row['input_hashes'][name]=expected[name]
+                require(row['input_hashes']==expected,'projection input identity')
+            return m1.content_hash(projection)
+        projected_actual,projected_p0=projected_hash(actual),projected_hash(p0)
+        require(projected_actual==original['account_sha256'] and projected_p0==original['p0_sha256'],'factual/P0 projection mismatch outside known storage digests')
+        print(json.dumps({'matched_projection_only':end,'raw_actual_sha256':m1.content_hash(actual),'raw_p0_sha256':m1.content_hash(p0),'projected_actual_sha256':projected_actual,'projected_p0_sha256':projected_p0}),flush=True)
+        require(measured==original['portfolio'] and c._window_metrics(p0,window)==original['fixed_p0'],'factual/P0 metric identity')
+        if n:
+            c._check_carry(prev,actual,old_end,opening)
+            active=schedule[-1]; incumbent=earlier[-1]
+            alt=assess((*schedule[:-1],PolicyActivation(active.session,active.policy,allow_entries=not active.allow_entries)))
+            c._check_carry(prev,alt,old_end,opening)
+            alternate=c._window_metrics(alt,window)
+            require(c._entry_feedback(active,measured,alternate)==original['matched_entry_feedback'],'sidecar exact identity')
+            cont=assess(earlier); c._check_carry(prev,cont,old_end,opening)
+            contm=c._window_metrics(cont,window)
+            changed=(active.policy!=incumbent.policy or active.allow_entries!=incumbent.allow_entries)
+            if decision:
+                require(original['previous_boundary_disposition']=='MODEL_COMMITMENT','decision disposition')
+            if decision and changed:
+                verdict=m1._hypothesis_outcome({'response':{'prediction':decision['choice']['prediction']}},research_utility(contm,measured))
+                require(verdict==original['previous_prediction_outcome'],'forecast exact identity')
+            elif decision:
+                require(original['previous_prediction_outcome']=={'verdict':'inconclusive','signed_effects':{},'reason':'unchanged_action'} and contm==measured,'unchanged decision mismatch')
+            else:
+                require(original['previous_boundary_disposition']=='NO_VALID_COMMITMENT' and original['previous_prediction_outcome'] is None and contm==measured,'carry outcome mismatch')
+            row={'index':n,'decision':decision['choice']['action'] if decision else 'CARRY','opening_account_sha256':m1.content_hash(prev),'opening_pending_sha256':m1.content_hash({k:v['pending_intents'] for k,v in prev.items()}),'candidate_account_sha256':m1.content_hash(actual),'continue_account_sha256':m1.content_hash(cont),'entry_toggle_account_sha256':m1.content_hash(alt),'candidate_metrics':measured,'continue_metrics':contm,'entry_toggle_metrics':alternate,'arm':arm,'start':opening,'end':end,'cross_runtime_diagnostic_only':True,'strict_original_byte_receipt_admission':False,'action_changed':changed if decision else None,'archived_forecast':original['previous_prediction_outcome'],'policy_hash':m1.policy_hash(active.policy),'entries_enabled':active.allow_entries,'incumbent_policy_hash':m1.policy_hash(incumbent.policy),'incumbent_entries_enabled':incumbent.allow_entries,'scenario_opening_account_sha256':{s:m1.content_hash(prev[s]) for s in ('base','stress')},'scenario_opening_pending_sha256':{s:m1.content_hash(prev[s]['pending_intents']) for s in ('base','stress')},'scenario_candidate_account_sha256':{s:m1.content_hash(actual[s]) for s in ('base','stress')},'scenario_continue_account_sha256':{s:m1.content_hash(cont[s]) for s in ('base','stress')},'scenario_toggle_account_sha256':{s:m1.content_hash(alt[s]) for s in ('base','stress')}}
+            row['signed_continue']={s:{key:measured[s]['metrics'][key]-contm[s]['metrics'][key] for key in ('total_return','cagr','max_drawdown','closed_trade_count')} for s in ('base','stress')}
+            row['signed_toggle']={s:{key:measured[s]['metrics'][key]-alternate[s]['metrics'][key] for key in ('total_return','cagr','max_drawdown','closed_trade_count')} for s in ('base','stress')}
+            require(all(file_hash(prefix/name)==value for name,value in files.items()),'prefix changed during evaluation')
+            report.append(row)
+            print(json.dumps({'completed_boundary':row},sort_keys=True),flush=True)
+        prev=actual
+        print(json.dumps({'matched_historical_projection':end,'account_sha256':original['account_sha256'],'p0_sha256':original['p0_sha256']}),flush=True)
+    require(all(file_hash(corpus/name)==expected for name,expected in p['custody']['corpus'].items()),'corpus changed')
+    if count==8:
+        require(projected_actual==r['account_sha256'] and projected_p0==r['fixed_p0_sha256'],'terminal result projection')
+    print(json.dumps({'arm':arm,'archive_sha256':known[arm],'archived_runtime':p['runtime'],'observed_python':platform.python_version(),'observed_sqlite':sqlite3.sqlite_version,'matched_count':count,'counterfactuals':report,'cross_runtime_diagnostic_only':True,'strict_original_byte_receipt_admission':False},sort_keys=True),flush=True)
+if __name__=='__main__':
+    main(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),int(sys.argv[4]))

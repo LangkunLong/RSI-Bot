@@ -1,0 +1,84 @@
+import json
+import unittest
+from copy import deepcopy
+from scripts.neutral_reasoning_cases import build_case, render_bank, validate_bank, score_bank, grade, digest, FIELDS
+
+class NeutralReasoningCasesTest(unittest.TestCase):
+    def setUp(self):
+        self.requests,self.key,self.plan=render_bank(); self.seal=digest(self.plan)
+        self.rows=[{'request_id':r['request_id'],'transport_status':'ok','text':json.dumps(self.key[r['request_id']])} for r in self.requests]
+    def score(self,rows=None,requests=None,key=None,plan=None,seal=None):
+        return score_bank(self.rows if rows is None else rows,requests=self.requests if requests is None else requests,key=self.key if key is None else key,plan=self.plan if plan is None else plan,expected_plan_sha256=self.seal if seal is None else seal)
+    def test_deterministic_balanced_blind(self):
+        self.assertEqual(render_bank(),(self.requests,self.key,self.plan))
+        validate_bank(self.requests,self.key,self.plan,self.seal)
+        self.assertEqual(len(set(r['request_id'] for r in self.requests)),32)
+        self.assertEqual(sum(p['order']=='AB' for p in self.plan['pairs']),8)
+        raws={r['request_id']:r['prompt'] for r in self.requests}
+        for p in self.plan['pairs']:
+            a,b=(raws[p['requests'][arm]] for arm in ('A','B'))
+            common,extra=b.split('\n')
+            self.assertEqual(a,common)
+            self.assertNotIn('forecast_verdict',json.loads(extra)['derived_facts'])
+            self.assertNotIn('status',json.loads(extra)['derived_facts'])
+        out=self.score(); self.assertEqual(out['paired']['both_correct'],16)
+        self.assertEqual(out['arms']['A']['correct'],16)
+        self.assertTrue(out['complete_pairs'])
+    def test_plan_key_requests_and_ids_custody(self):
+        plan=deepcopy(self.plan); plan['no_history']=False
+        with self.assertRaises(ValueError): self.score(plan=plan)
+        key=deepcopy(self.key); key[self.requests[0]['request_id']]['status']='invalid'
+        with self.assertRaises(ValueError): self.score(key=key)
+        requests=deepcopy(self.requests); requests[0]['prompt']+='tampered'
+        with self.assertRaises(ValueError): self.score(requests=requests)
+        plan=deepcopy(self.plan); plan['pairs'][1]['requests']['A']=plan['pairs'][0]['requests']['A']
+        with self.assertRaises(ValueError): self.score(plan=plan,seal=digest(plan))
+        for rows in (self.rows+[self.rows[0]],self.rows[:-1],self.rows+[{**self.rows[0],'request_id':'extra'}]):
+            with self.assertRaises(ValueError): self.score(rows=rows)
+    def test_transport_and_invalid_output(self):
+        rows=deepcopy(self.rows); rows[0]['transport_status']='transport_failure'; rows[0]['text']=None
+        rows[1]['text']='not JSON'
+        out=self.score(rows=rows)
+        self.assertFalse(out['complete_pairs']); self.assertEqual(out['paired']['transport_incomplete'],1)
+        self.assertEqual(sum(out['arms'][a]['invalid_output'] for a in ('A','B')),1)
+        for val in ('unknown','transport_failure'):
+            rows=deepcopy(self.rows); rows[0]['transport_status']=val
+            with self.assertRaises(ValueError): self.score(rows=rows)
+        rows=deepcopy(self.rows); rows[0]['extra']=True
+        with self.assertRaises(ValueError): self.score(rows=rows)
+    def test_arithmetic_and_structural_invalid(self):
+        _,_,answer=build_case(10)
+        self.assertTrue(grade(json.dumps(answer),answer)['all_required_correct'])
+        wrong={**answer,'delta_stress':0}
+        self.assertFalse(grade(json.dumps(wrong),answer)['fields']['delta_stress'])
+        _,_,answer=build_case(7)
+        for wrong in ({**answer,'new_buys':False},{**answer,'delta_base':True},{**answer,'delta_base':float('nan')}):
+            self.assertEqual(grade(json.dumps(wrong),answer)['status'],'invalid_output')
+        txt=json.dumps(answer); self.assertEqual(grade(txt[:-1]+',"new_buys":0}',answer)['status'],'invalid_output')
+        _,_,answer=build_case(14)
+        self.assertEqual(answer['direction'],'mixed')
+        self.assertIs(answer['prior_claim_consistent'],False)
+        wrong={**answer,'prior_claim_consistent':True}
+        self.assertFalse(grade(json.dumps(wrong),answer)['fields']['prior_claim_consistent'])
+        self.assertEqual(grade(json.dumps({**answer,'extra':1}),answer)['status'],'invalid_output')
+    def test_fixed_cases(self):
+        verdicts=['supported','rejected','rejected','supported','rejected','supported','rejected','supported','inconclusive','rejected','ungraded','ungraded','supported','rejected','rejected','ungraded']
+        for i,verdict in enumerate(verdicts):
+            raw,facts,key=build_case(i)
+            self.assertEqual(set(key),set(FIELDS)); self.assertEqual(key['forecast_verdict'],verdict)
+            self.assertFalse(set(facts)&{'forecast_verdict','status','direction','prior_claim_consistent'})
+        for i,scope,action,ref_on,cand_on in ((5,'ENTRY_TOGGLE','ABSTAIN',True,False),(6,'CONTINUE','KEEP',False,True),(7,'CONTINUE','ABSTAIN',True,False)):
+            raw,facts,answer=build_case(i)
+            self.assertEqual(answer['scope'],scope)
+            self.assertEqual(raw['recorded_action'],action)
+            self.assertIs(facts['reference_entries_enabled'],ref_on)
+            self.assertIs(facts['candidate_entries_enabled'],cand_on)
+            self.assertEqual(facts['reference_policy_id'],facts['candidate_policy_id'])
+            self.assertEqual(raw['comparison_request'],'same-policy entry permission' if scope=='ENTRY_TOGGLE' else 'continue incumbent from same starting state')
+        self.assertEqual(build_case(4)[2]['delta_base'],-.01)
+        self.assertEqual(build_case(8)[2]['status'],'unchanged')
+        self.assertEqual(build_case(9)[2]['status'],'comparable')
+        self.assertEqual(build_case(11)[2]['reference_id'],None)
+        self.assertEqual(build_case(15)[2]['reference_id'],None)
+
+if __name__=='__main__': unittest.main()

@@ -1,0 +1,89 @@
+from pathlib import Path
+import hashlib,json,sqlite3,zipfile,math,sys
+from collections import Counter
+H = {
+'1A':'2b72c4b45f2513a63fb542546bb2f6abbf90bdc01bdee9d5e5ddd361ba458cf1',
+'1B':'c5c5f9224b9a1a157f5502a7f9420405040d4158b45d70114338b81227bc8149',
+'2B':'1b33aa466e62fc56979164baf0727bea23b9913c44c6481cf17e4ac159b89a33',
+'2A':'874e911b022d891f3fed4e233d826e439cdd3f5ae5a929bebfe24c52d9e6febf'}
+S=('base','stress')
+def sha(b): return hashlib.sha256(b).hexdigest()
+def h(x): return sha((json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False)+'\n').encode())
+def require(ok,code):
+    if not ok: raise ValueError(code)
+def audit(path,arm):
+    require(sha(path.read_bytes())==H[arm],'archive identity')
+    with zipfile.ZipFile(path) as z:
+        require(len(z.namelist())==len(set(z.namelist())),'duplicate member')
+        m=json.loads(z.read('manifest.json'))
+        require(set(z.namelist())==set(m['files'])|{'manifest.json'},'member coverage')
+        for name,entry in m['files'].items():
+            b=z.read(name); require(len(b)==entry[2] and sha(b)==entry[3],'member digest')
+        p=json.loads(z.read(arm+'.json')); r=json.loads(z.read(arm+'-result.json'))
+        require(h({k:v for k,v in p.items() if k!='plan_sha256'})==p['plan_sha256']==r['plan_sha256'],'plan hash')
+        for k,d in [('account','account_sha256'),('fixed_p0','fixed_p0_sha256'),('commitments','commitments_sha256'),('settlements','settlement_sha256'),('carry_forwards','carry_forwards_sha256')]:
+            require(h(r[k])==r[d],'result '+k)
+        db=sqlite3.connect(':memory:'); db.deserialize(z.read(arm+'/events.sqlite3'))
+        require(db.execute('pragma integrity_check').fetchone()[0]=='ok','sqlite integrity')
+        events=[(seq,kind,json.loads(raw)) for seq,kind,raw in db.execute('select * from events order by sequence')]
+        db.close()
+    require(Counter(k for _,k,_ in events)==m['events'],'event counts')
+    def matching(kind): return [(i,x) for i,k,x in events if k==kind]
+    settled=matching('continuous_settled'); commits=matching('continuous_committed')
+    require([x for _,x in settled]==r['settlements'] and [x for _,x in commits]==r['commitments'],'journal/result mismatch')
+    require(r['status']=='complete' and len(settled)==8,'completion')
+    done=matching('continuous_completed'); require(len(done)==1 and all(r[k]==v for k,v in done[0][1].items()),'terminal event')
+    require([x for _,x in matching('continuous_carried_forward')]==r['carry_forwards'],'carry ledger')
+    calls={}
+    for kind in ('dispatch_intent','worker_settled','continuous_worker_receipt'):
+        rows=matching(kind); calls[kind]={x['call_id']:(i,x) for i,x in rows}
+        require(len(rows)==len(calls[kind]),'duplicate call')
+    require(all(set(calls[k])==set(calls['dispatch_intent']) for k in calls),'call coverage')
+    for call,(i,d) in calls['dispatch_intent'].items():
+        j,w=calls['worker_settled'][call]; k,v=calls['continuous_worker_receipt'][call]
+        require(i<j<k and h(d['request'])==d['request_sha256'] and h(w['result'])==v['result_sha256'],'dispatch receipt')
+    rows=[]; policy=p['initial_policy']; enabled=True
+    for n in range(1,8):
+        i,prev=settled[n-1]; j,out=settled[n]
+        require(prev['end']<out['start'] and out['input_prefix_sha256']==p['windows'][n]['prefix_sha256'],'window chronology')
+        slot=[(k,c) for k,c in commits if i<k<j]
+        require(len(slot) in (0,1),'commitment uniqueness')
+        fb=out['previous_prediction_outcome']; side=out['matched_entry_feedback']
+        for s in S:
+            a=side['entries_on' if side['factual_entries_enabled'] else 'entries_off'][s]
+            b=out['portfolio'][s]
+            require(a['total_return']==b['metrics']['total_return'] and a['max_window_drawdown']==b['metrics']['max_drawdown'] and a['buy_fills']==b['diagnostics']['buy_fills'] and a['closed_trades']==b['metrics']['closed_trade_count'] and a['mean_close_exposure']==b['diagnostics']['mean_close_exposure'],'factual sidecar mismatch')
+        require(type(side['factual_entries_enabled']) is bool,'entry status')
+        base={'index':n,'strict_local_comparable':False,'strict_local_reason':'alternate_account_and_opening_pending_receipt_not_retained','sidecar_source_attested_only':True}
+        if not slot:
+            require(out['previous_boundary_disposition']=='NO_VALID_COMMITMENT','missing commitment')
+            rows.append({**base,'action':'CARRY','forecast_grade':None,'change':'carry'})
+            continue
+        k,c=slot[0]; choice=c['choice']; pred=choice['prediction']; call=c['call_id']
+        dseq,d=calls['dispatch_intent'][call]; wseq,w=calls['worker_settled'][call]; rtseq,v=calls['continuous_worker_receipt'][call]
+        raw=w['result']['response']; req=d['request']
+        require(i<dseq<wseq<rtseq<k<j and h(prev)==c['after_settlement_sha256'] and c['as_of']==prev['end'] and c['activation']==out['start'],'commit chronology')
+        require(raw['prediction']==pred and raw['evidence_ids']==choice['evidence_ids'] and raw['context_sha256']==choice['context_sha256']==req['context_sha256'] and set(choice['evidence_ids'])<=set(req['evidence_ids']),'claim binding')
+        action=choice['action']; active=action!='ABSTAIN'; next_policy=c['policy']
+        require(raw['decision']['action']==action and raw['decision']['policy_hash']==choice['policy_hash'],'action binding')
+        require(side['factual_entries_enabled']==active,'action permission mismatch')
+        changed=next_policy!=policy or active!=enabled; change='policy' if next_policy!=policy else 'permission' if active!=enabled else 'unchanged'
+        signed=fb.get('signed_effects',{}); grade=None
+        if not changed:
+            require(fb.get('verdict')=='inconclusive' and not signed,'no-op outcome')
+        else:
+            require(set(signed)==set(S) and all(type(x) in (int,float) and math.isfinite(x) for x in signed.values()),'forecast evidence')
+            threshold=pred['minimum_effect']; grade='supported' if all(x>0 and x>=threshold for x in signed.values()) else 'rejected'
+        row={**base,'action':action,'change':change,'forecast_grade':grade,'archived_verdict':fb.get('verdict'),'metric':pred['metric'],'direction':pred['direction'],'signed_effects':signed}
+        factual='entries_on' if active else 'entries_off'; alt='entries_off' if active else 'entries_on'
+        row['same_policy_return_delta']={s:side[factual][s]['total_return']-side[alt][s]['total_return'] for s in S}
+        row['same_policy_return_direction']='win' if all(v>0 for v in row['same_policy_return_delta'].values()) else 'loss' if all(v<0 for v in row['same_policy_return_delta'].values()) else 'mixed_or_tie'
+        rows.append(row); policy=next_policy; enabled=active
+    return {'arm':arm,'calls':len(calls['dispatch_intent']),'researcher_sha256':p['researcher_sha256'],
+            'forecast_coverage':dict(Counter(x['forecast_grade'] or 'ungraded' for x in rows)),
+            'actions':dict(Counter(x['action'] for x in rows)),'changes':dict(Counter(x['change'] for x in rows)),
+            'strict_local_coverage':0,'rows':rows,'conditional_entry_results':dict(Counter(x['same_policy_return_direction'] for x in rows if x['change']!='carry')),
+            'full_portfolio_descriptive':{s:{'actual_return':r['account'][s]['metrics']['total_return'],'p0_return':r['fixed_p0'][s]['metrics']['total_return'],'actual_drawdown':r['account'][s]['metrics']['max_drawdown'],'p0_drawdown':r['fixed_p0'][s]['metrics']['max_drawdown']} for s in S},
+            'full_method_comparison':'not_a_revised_method_comparison'}
+if __name__=='__main__':
+    root=Path(sys.argv[1]); print(json.dumps([audit(root/f'receipts{i}'/f'origin-v2-{arm}.zip',arm) for i,arm in enumerate(H)],indent=2,allow_nan=False))

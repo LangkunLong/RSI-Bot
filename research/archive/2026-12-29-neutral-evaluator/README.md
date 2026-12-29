@@ -1,0 +1,9 @@
+# Neutral evaluator, historical reconstruction and comprehension research archive
+
+Completed retrospective and synthetic research only. See [aggregate results](../../../docs/neutral-evaluator-research-2026-12-29.md).
+
+The eight `.py.txt` members are exact inert source/test snapshots; they are not part of the active strategy, runtime, transport, or test discovery. The neutral evaluator received seven focused tests plus four independent controls. The reasoning renderer/scorer received five focused tests plus independent verification of all 16 case answers. The first two reconstructed historical windows were independently reproduced, and all four eight-window paths were reconciled against their original results as a separate cross-runtime diagnostic. This is not full repository release verification or original-byte receipt admission.
+
+The historical normalization adapter was run on 54 reconstructed comparisons and independently cross-checked by aggregate recomputation, but its exact executable source/output could not be staged independently for this publication. It is not included or represented as reproducible from this archive alone. The original semantic/source custody and independently verified local effects are described in the report. The archived evaluator and audit/reconstruction scripts remain useful source references; the raw authorized data, original archives, full run output, provider answers, answer-key artifact and access information are not published. The synthetic renderer contains its deliberate case definitions and grading logic; these completed cases are development evidence and should not be reused as an untouched qualification set.
+
+No credentials, private journals, raw model requests/responses, market input data, paid-run authorization, or deployment configuration are included. Nothing in this archive changes active execution behavior. No new experiment or model dispatch is authorized by this archive.
