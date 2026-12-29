@@ -451,6 +451,13 @@ CONTINUOUS_OPTIONAL_SCHEMA: dict[str, Any] = {
 
 
 def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
+    if "strategy_space" in request:
+        from core.selection import composable_continuous as cmp
+
+        cmp.project_request(request)
+        if request["phase"] == CONTINUOUS_NATIVE_OPTIONAL_PHASE:
+            return cmp.wire_schema()
+        return CONTINUOUS_DECISION_SCHEMA
     if request.get("experiment_contract") == CONTINUOUS_CONTRACT:
         if request.get("phase") == "continuous_commit":
             return CONTINUOUS_DECISION_SCHEMA
@@ -900,7 +907,21 @@ def _dispatch_once(
     settled, reserved, intent = _call_events(journal, call_id)
     request_bytes = canonical_json_bytes(request)
     dispatch_payload = canonical_json_bytes({"agent": agent, "request": request})
-    if len(dispatch_payload) > MAX_REQUEST_BYTES:
+    if "matched_evidence_bytes" in request or "matched_evidence_bytes" in runtime:
+        from core.selection import composable_continuous as cmp
+
+        if (runtime.get("matched_evidence_bytes") != cmp.MATCHED_BASE_BYTES
+                or request.get("matched_evidence_bytes") != cmp.MATCHED_BASE_BYTES
+                or request.get("strategy_space") != runtime.get("strategy_space")
+                or not (cmp.request_fits(agent, request) if runtime.get("strategy_space") == cmp.SPACE
+                        else cmp.matched_control_fits(agent, request))):
+            raise CampaignBlocked("matched experimental request does not match locked envelope")
+    elif "strategy_space" in request or "strategy_space" in runtime:
+        from core.selection import composable_continuous as cmp
+
+        if runtime.get("strategy_space") != cmp.SPACE or not cmp.request_fits(agent, request):
+            raise CampaignBlocked("composable request does not match its locked envelope")
+    elif len(dispatch_payload) > MAX_REQUEST_BYTES:
         raise CampaignBlocked("agent plus worker request exceeds the frozen 16 KiB limit")
     if settled is not None:
         if intent is None or intent.get("request_sha256") != hashlib.sha256(request_bytes).hexdigest():

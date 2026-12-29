@@ -19,6 +19,7 @@ import pandas as pd
 import numpy as np
 
 from core.backtest_fills import FrictionScenario, apply_friction
+from core.entry_expression import EntryExpression
 
 
 INPUT_FILES = (
@@ -58,6 +59,7 @@ class PolicySpec:
     volume_multiplier: float = 1.5
     exit_sessions: int = 10
     entry_rule: str = "breakout"
+    entry_expression: EntryExpression | None = None
 
     def __post_init__(self) -> None:
         if type(self.breakout_sessions) is not int or self.breakout_sessions not in {10, 20, 30, 40, 50, 60}:
@@ -70,8 +72,15 @@ class PolicySpec:
             raise ValueError("volume_multiplier is outside the permitted strategy grammar")
         if type(self.exit_sessions) is not int or self.exit_sessions not in {5, 10, 20}:
             raise ValueError("exit_sessions is outside the permitted strategy grammar")
-        if type(self.entry_rule) is not str or self.entry_rule not in ("breakout", "ema_cross"):
+        if type(self.entry_rule) is not str or self.entry_rule not in ("breakout", "ema_cross", "expression"):
             raise ValueError("entry_rule is outside the permitted strategy grammar")
+        if self.entry_rule == "expression":
+            if type(self.entry_expression) is not EntryExpression:
+                raise ValueError("expression requires validated entry expression")
+            if self.breakout_sessions != 20 or self.volume_multiplier != 1.5:
+                raise ValueError("inactive legacy entry parameters must remain canonical")
+        elif self.entry_expression is not None:
+            raise ValueError("ambiguous expression on legacy entry rule")
 
     def settings(self) -> dict[str, object]:
         values: dict[str, object] = {
@@ -82,7 +91,27 @@ class PolicySpec:
         # Keep the original breakout receipt and policy hash representation.
         if self.entry_rule != "breakout":
             values["entry_rule"] = self.entry_rule
+        if self.entry_expression is not None:
+            values["entry_expression"] = self.entry_expression.settings()
         return values
+
+
+def policy_from_settings(value: dict[str, object]) -> PolicySpec:
+    """Decode a canonical serialized policy receipt, not an unvalidated proposal."""
+    if type(value) is not dict:
+        raise ValueError("policy settings must be an object")
+    settings = dict(value)
+    if "entry_expression" in settings:
+        settings["entry_expression"] = EntryExpression.from_settings(settings["entry_expression"])
+    try:
+        policy = PolicySpec(**settings)
+    except TypeError as exc:
+        raise ValueError("invalid policy settings") from exc
+    if json.dumps(policy.settings(), sort_keys=True, separators=(",", ":"), allow_nan=False) != json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ):
+        raise ValueError("noncanonical policy settings")
+    return policy
 
 
 @dataclass(frozen=True)
@@ -215,9 +244,10 @@ def _signal_candidates(
             row["high"] for row in lookback if row is not None
         ):
             continue
-        mean_volume = sum(row["volume"] for row in lookback if row is not None) / policy.breakout_sessions
-        if current["volume"] < policy.volume_multiplier * mean_volume:
-            continue
+        if policy.entry_rule != "expression":
+            mean_volume = sum(row["volume"] for row in lookback if row is not None) / policy.breakout_sessions
+            if current["volume"] < policy.volume_multiplier * mean_volume:
+                continue
         eligible_days = sessions[day_index + 1 - ENTRY_HISTORY_SESSIONS : day_index + 1]
         history = [ticker_rows.get(session) for session in eligible_days]
         if any(row is None or not row["bar_valid"] or row["volume"] <= 0 for row in history):
@@ -225,6 +255,8 @@ def _signal_candidates(
         if policy.entry_rule == "ema_cross" and not _ema_crosses_up(
             [row["close"] for row in history], policy.breakout_sessions
         ):
+            continue
+        if policy.entry_expression is not None and not policy.entry_expression.matches(history[:-1], current):
             continue
         rank_reference = ticker_rows.get(sessions[day_index - 63])
         if rank_reference is None or rank_reference["close"] <= 0:
