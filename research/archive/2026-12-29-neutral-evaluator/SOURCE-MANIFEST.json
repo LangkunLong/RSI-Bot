@@ -1,0 +1,48 @@
+{
+  "archive_only": true,
+  "files": {
+    "audit_step1_learning.py.txt": {
+      "sha256": "bc33a3e2461ab80768db82fdcaf831424223c017b8ef43bc11f20288557f8e54",
+      "size_bytes": 7815,
+      "status": "exact inert source snapshot"
+    },
+    "neutral_evaluation.py.txt": {
+      "sha256": "11f6a77e7f7625c9ae3b0f4a6c164ac64a4c939a82510241847962cb5c9afcc2",
+      "size_bytes": 11003,
+      "status": "exact inert source snapshot"
+    },
+    "neutral_reasoning_cases.py.txt": {
+      "sha256": "eb0eed722270f5e555a7c2b01f52ba1426b9a388dc703552802d7bd14c128a70",
+      "size_bytes": 15484,
+      "status": "exact inert source snapshot"
+    },
+    "offline_reconstruct.py.txt": {
+      "sha256": "2aed56b6bb8f85a34426d26fc5b62f10d89d015141fe5a05a08e9409906dde9d",
+      "size_bytes": 5912,
+      "status": "exact inert source snapshot"
+    },
+    "offline_reconstruct_cross_runtime.py.txt": {
+      "sha256": "51f86d23e3f128b3630ef372e5169fef99b6218cca82338433cef8fc5accc752",
+      "size_bytes": 8059,
+      "status": "exact inert source snapshot"
+    },
+    "offline_reconstruct_cross_runtime_full.py.txt": {
+      "sha256": "f47f2e5b55e7fba93b743734be19e7c2b876bd09f7a6ba922b7c741820731f93",
+      "size_bytes": 11256,
+      "status": "exact inert source snapshot"
+    },
+    "test_neutral_evaluation.py.txt": {
+      "sha256": "342624d8cc145b2ced5133d0c8e82568a3a24e10abe1a9bfe8e3ab472ff93811",
+      "size_bytes": 9167,
+      "status": "exact inert source snapshot"
+    },
+    "test_neutral_reasoning_cases.py.txt": {
+      "sha256": "452be9caa7fa95dcb4173debaced29060f603f27be61876a405d38c85e91bdd5",
+      "size_bytes": 5961,
+      "status": "exact inert source snapshot"
+    }
+  },
+  "normalization_adapter": "exact executable source not included; aggregate results independently reconciled",
+  "source_base": "dab6d474abe605b32e006ab0df57a8fdb3a75ba0",
+  "source_tree": "87de8983f05a1eff141698a4681993be79342ab5"
+}

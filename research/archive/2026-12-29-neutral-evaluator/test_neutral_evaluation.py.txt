@@ -1,0 +1,174 @@
+from copy import deepcopy
+import unittest
+
+from core.selection.neutral_evaluation import compare, digest, grade_claim
+
+SCENARIOS = ('base', 'stress')
+ROLES = ('candidate', 'reference')
+
+
+def fixture(comparator='CONTINUE', abstain=False, unchanged=False):
+    scope = {'as_of': '2024-03-31', 'start': '2024-04-01', 'end': '2024-06-28',
+             **{k: digest(k) for k in ('data_sha256', 'opening_account_sha256', 'pending_orders_sha256',
+                                      'cost_sha256', 'revision_sha256', 'action_space_sha256', 'budget_sha256')}}
+    p = {'policy_sha256': digest('incumbent'), 'entries_enabled': True}
+    q = {'policy_sha256': digest('candidate'), 'entries_enabled': True}
+    if abstain or comparator == 'ENTRY_TOGGLE':
+        q = {**p, 'entries_enabled': False}
+    elif unchanged:
+        q = dict(p)
+    if comparator in ('PORTFOLIO_P0', 'FROZEN_METHOD'):
+        p = {s: {'path_sha256': digest(f'control path {s}')} for s in SCENARIOS}
+        q = {s: {'path_sha256': digest(f'candidate path {s}')} for s in SCENARIOS}
+    bindings = {'candidate': q, 'reference': p}
+    methods = {'candidate': digest('method'), 'reference': digest('method')}
+    if comparator == 'FROZEN_METHOD':
+        methods['reference'] = digest('frozen')
+    def rows(role):
+        disposition = ('FULL_PATH' if comparator in ('PORTFOLIO_P0', 'FROZEN_METHOD') else
+                       ('MODEL_COMMITMENT' if role == 'candidate' else 'CONTROL'))
+        return {s: {'receipt_id': f'{role}:{s}', 'scope': deepcopy(scope), 'scenario': s,
+                    'comparator': comparator, 'status': 'complete',
+                    'binding': (bindings[role][s] if comparator in ('PORTFOLIO_P0', 'FROZEN_METHOD') else bindings[role]).copy(),
+                    'method_sha256': methods[role], 'disposition': disposition,
+                    'decision_evidence': {'prior': '2024-03-29'}, 'decision_sha256': digest(role),
+                    'metrics': {'total_return': .02, 'cagr': .08, 'max_drawdown': .1,
+                                'closed_trade_count': 2, 'buy_fills': 2}}
+                for s in SCENARIOS}
+    return dict(scope=scope, comparator=comparator, candidate=rows('candidate'), reference=rows('reference'),
+                expected_bindings=bindings, expected_methods=methods)
+
+
+def seals(args):
+    return {r: {s: digest(row) for s, row in args[r].items()} for r in ROLES}
+
+
+def assess(args):
+    return compare(**args, expected_digests=seals(args))
+
+
+def forecast(out, **overrides):
+    value = {k: out[k] for k in ('comparator', 'scope_sha256', 'candidate_binding', 'reference_binding',
+                                'candidate_method_sha256', 'reference_method_sha256', 'decision_sha256', 'as_of')}
+    return {**value, 'metric': 'cagr', 'unit': 'fraction', 'direction': 'increase', 'minimum_effect': .05,
+            **overrides}
+
+
+def grade(out, **overrides):
+    claim = forecast(out, **overrides)
+    return grade_claim(out, claim, admitted_claim_sha256=digest(claim))
+
+
+class NeutralEvaluationTest(unittest.TestCase):
+    def test_positive_negative_and_sign(self):
+        args = fixture()
+        for row in args['candidate'].values():
+            row['metrics'].update(total_return=.12, cagr=.18, max_drawdown=.08)
+        out = assess(args)
+        self.assertTrue(out['comparable'])
+        self.assertAlmostEqual(out['worst_cost_return_lift'], .10)
+        self.assertAlmostEqual(out['max_drawdown_delta'], -.02)
+        self.assertEqual(grade(out)['verdict'], 'supported')
+        args['candidate']['stress']['metrics']['cagr'] = -.02
+        self.assertEqual(grade(assess(args))['verdict'], 'rejected')
+        self.assertEqual(grade(assess(args), metric='max_drawdown', direction='decrease',
+                               minimum_effect=.01)['verdict'], 'supported')
+        self.assertEqual(grade(assess(args), metric='max_drawdown', direction='increase',
+                               minimum_effect=.01)['verdict'], 'rejected')
+
+    def test_abstain_valid_and_inherited_exits_not_new_buys(self):
+        args = fixture(abstain=True)
+        for row in args['candidate'].values():
+            row['metrics'].update(total_return=-.03, buy_fills=0, closed_trade_count=5)
+        out = assess(args)
+        self.assertTrue(out['comparable'] and out['valid_model_commitment'])
+        self.assertFalse(out['unchanged_action'])
+        self.assertAlmostEqual(out['worst_cost_return_lift'], -.05)
+        self.assertEqual(out['new_entry_counts']['base']['candidate'], 0)
+
+    def test_noncomparability(self):
+        for mutation in ('missing', 'scope', 'binding', 'future', 'duplicate', 'carry', 'incomplete',
+                         'bad_date', 'decision', 'wrong_comparator'):
+            with self.subTest(mutation=mutation):
+                args = fixture()
+                row = args['candidate']['base']
+                if mutation == 'missing':
+                    del args['candidate']['stress']
+                elif mutation == 'scope':
+                    row['scope']['pending_orders_sha256'] = digest('wrong')
+                elif mutation == 'binding':
+                    row['binding']['entries_enabled'] = False
+                elif mutation == 'future':
+                    row['decision_evidence']['prior'] = '2024-04-01'
+                elif mutation == 'duplicate':
+                    row['receipt_id'] = args['reference']['base']['receipt_id']
+                elif mutation == 'carry':
+                    for r in args['candidate'].values():
+                        r['disposition'] = 'NO_VALID_COMMITMENT'
+                elif mutation == 'incomplete':
+                    row['status'] = 'incomplete'
+                elif mutation == 'bad_date':
+                    row['decision_evidence']['prior'] = '20240329'
+                elif mutation == 'decision':
+                    row['decision_sha256'] = digest('different')
+                else:
+                    row['comparator'] = 'PORTFOLIO_P0'
+                out = assess(args)
+                self.assertFalse(out['comparable'])
+                self.assertIsNone(out['worst_cost_return_lift'])
+
+    def test_receipt_and_claim_seals(self):
+        args = fixture()
+        out = assess(args)
+        claim = forecast(out)
+        seal = digest(claim)
+        self.assertEqual(grade_claim(out, {**claim, 'direction': 'decrease'}, admitted_claim_sha256=seal)
+                         ['reason'], 'missing_or_changed_precommitment')
+        self.assertEqual(grade(out, decision_sha256=digest('wrong'))['reason'], 'claim_binding_mismatch')
+        self.assertEqual(grade(out, as_of='2024-04-01')['reason'], 'claim_binding_mismatch')
+        receipt_seals = seals(args)
+        args['candidate']['base']['metrics']['total_return'] = 1.0
+        self.assertEqual(compare(**args, expected_digests=receipt_seals)['reason'], 'receipt_digest_mismatch')
+
+    def test_noop_missing_and_wrong_comparator_units(self):
+        self.assertEqual(grade(assess(fixture(unchanged=True)))['verdict'], 'inconclusive')
+        args = fixture()
+        args['candidate']['base']['metrics']['cagr'] = None
+        self.assertEqual(grade(assess(args))['reason'], 'missing_metric')
+        self.assertEqual(grade(assess(fixture()), unit='percent')['verdict'], 'inconclusive')
+        for comparator in ('PORTFOLIO_P0', 'FROZEN_METHOD'):
+            out = assess(fixture(comparator))
+            self.assertTrue(out['comparable'])
+            self.assertIsNone(out['unchanged_action'])
+            self.assertEqual(grade(out)['verdict'], 'inconclusive')
+        self.assertTrue(assess(fixture('ENTRY_TOGGLE'))['comparable'])
+        args = fixture()
+        args['comparator'] = 'ENTRY_TOGGLE'
+        self.assertFalse(assess(args)['comparable'])
+
+    def test_claim_reference_and_method_binding_and_tiny_effect(self):
+        out = assess(fixture())
+        for key, wrong in (
+            ('reference_binding', {'policy_sha256': digest('other incumbent'), 'entries_enabled': True}),
+            ('reference_method_sha256', digest('other method')),
+            ('candidate_method_sha256', digest('other candidate method')),
+        ):
+            self.assertEqual(grade(out, **{key: wrong})['reason'], 'claim_binding_mismatch')
+        self.assertEqual(grade(out, minimum_effect=1e-13)['verdict'], 'rejected')
+        args = fixture()
+        args['candidate']['base']['metrics']['cagr'] = .08 - 1e-14
+        self.assertEqual(grade(assess(args), minimum_effect=1e-13)['verdict'], 'rejected')
+
+    def test_full_path_requires_scenario_binding(self):
+        args = fixture('FROZEN_METHOD')
+        self.assertTrue(assess(args)['comparable'])
+        self.assertNotEqual(args['expected_bindings']['candidate']['base'], args['expected_bindings']['candidate']['stress'])
+        del args['expected_bindings']['candidate']['stress']
+        self.assertEqual(assess(args)['reason'], 'missing_scenario_path_binding')
+        args = fixture('FROZEN_METHOD')
+        args['candidate']['stress']['binding'] = args['candidate']['base']['binding'].copy()
+        self.assertEqual(assess(args)['reason'], 'binding_or_method_mismatch')
+
+
+if __name__ == '__main__':
+    unittest.main()

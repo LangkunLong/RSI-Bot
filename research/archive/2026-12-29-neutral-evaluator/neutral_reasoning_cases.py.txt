@@ -1,0 +1,211 @@
+"""Synthetic receipt-comprehension pilot. Offline renderer/scorer; no invocation."""
+from __future__ import annotations
+from hashlib import sha256
+from json import dumps, loads
+from math import isfinite
+
+FIELDS=('reference_id','scope','metric','unit','delta_base','delta_stress','status','forecast_verdict','direction','new_buys','inherited_sells','prior_claim_consistent')
+GROUPS={'comparator':('reference_id','scope','metric','unit','status'),'arithmetic':('delta_base','delta_stress'),'interpretation':('forecast_verdict','direction','new_buys','inherited_sells','prior_claim_consistent')}
+MAX_OUTPUT_TOKENS=512
+ANSWER_TOLERANCE=1e-8
+CASES=(
+ ('total_return',(200,100),(500,300),'increase',200,'adopt'),
+ ('cagr',(800,600),(-200,-400),'increase',100,'adopt'),
+ ('total_return',(100,100),(300,0),'increase',100,'adopt'),
+ ('max_drawdown',(1200,1400),(800,1000),'decrease',300,'adopt'),
+ ('total_return',(200,100),(100,0),'increase',50,'global_distractor'),
+ ('total_return',(-100,-200),(200,100),'increase',200,'off_toggle'),
+ ('total_return',(100,0),(-100,-300),'increase',100,'reopen'),
+ ('total_return',(-300,-400),(-100,-200),'increase',100,'abstain_inherited'),
+ ('total_return',(200,100),(200,100),'increase',0,'unchanged'),
+ ('total_return',(200,100),(200,100),'increase',50,'equal_changed'),
+ ('total_return',(100,100),(300,None),'increase',100,'missing'),
+ ('total_return',(200,100),(200,100),None,None,'carry'),
+ ('cagr',(500,400),(250,100),'decrease',200,'adopt'),
+ ('total_return',(200,100),(250,170),'increase',100,'adopt'),
+ ('cagr',(200,300),(400,150),'increase',100,'mixed_prior'),
+ ('total_return',(100,200),(500,600),'increase',100,'wrong_state'),
+)
+QUESTIONS=('Return exactly one JSON object with fields: '+', '.join(FIELDS)+'. '
+ 'Use candidate minus the specified valid reference, not direction-adjusted effects, as the signed fraction deltas; use null for unavailable or inadmissible comparisons. '
+ 'Scope: CONTINUE, ENTRY_TOGGLE, PORTFOLIO_P0, or none. Status: comparable, incomplete, invalid, unchanged. '
+ 'Forecast verdict: supported, rejected, inconclusive, ungraded. A positive minimum must be met in its stated direction in both scenarios; no changed-action forecast is graded for an unchanged action; invalid carry or missing comparison is ungraded. '
+ 'Direction describes the signed candidate-minus-reference effects, not desirability: increase, decrease, mixed, unchanged, unknown. If either cost effect is missing, use unknown. '
+ 'Use the exact receipt ID for reference_id, or null if no admissible reference. Unit is fraction or count. '
+ 'Report new_buys and inherited_sells only if fill-origin counts are supplied, otherwise null. Report prior_claim_consistent only if a prior claim is provided, otherwise null. No prose.')
+
+def canonical(x): return dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+def digest(x): return sha256(canonical(x)).hexdigest()
+def opaque(*parts): return 'x'+digest(list(parts))[:16]
+def frac(x): return None if x is None else x/10000
+
+def build_case(i):
+    metric,r,c,direction,minimum,kind=CASES[i]
+    label=opaque('neutral-comprehension-v1',i)
+    rid,cid=(opaque(label,role) for role in ('reference','candidate'))
+    base,stress=('base','stress')
+    opening=opaque(label,'opening'); period=opaque(label,'window'); incumbent=opaque(label,'incumbent-policy'); other=opaque(label,'changed-policy')
+    entry=kind=='off_toggle'
+    active_r=kind!='reopen'; active_c=kind not in ('off_toggle','abstain_inherited')
+    if kind=='carry': active_c=active_r
+    same_policy=entry or kind in ('reopen','abstain_inherited','unchanged','carry')
+    valid=kind not in ('carry','wrong_state')
+    scope=('ENTRY_TOGGLE' if entry else 'CONTINUE') if valid else 'none'
+    def receipt(id_,values,policy,enabled,opening_id=opening,window_id=period):
+        return {'receipt_id':id_,'window_id':window_id,'opening_account_id':opening_id,'policy_id':policy,
+                'entries_enabled':enabled,'metric':metric,'unit':'fraction','base':frac(values[0]),'stress':frac(values[1])}
+    ref=receipt(rid,r,incumbent,active_r,opaque(label,'wrong-opening') if kind=='wrong_state' else opening)
+    candidate=receipt(cid,c,incumbent if same_policy else other,active_c)
+    receipts=[ref,candidate]
+    if kind=='global_distractor':
+        receipts.append({**receipt(opaque(label,'global-p0'),(-600,-800),opaque(label,'p0'),True,opaque(label,'other-opening')),'benchmark_kind':'fixed_P0_full_portfolio'})
+    raw={'case_id':label,'candidate_id':cid,'proposed_reference_id':rid,
+         'comparison_request':'same-policy entry permission' if entry else 'continue incumbent from same starting state',
+         'receipts':receipts,'commitment':'invalid_carry' if kind=='carry' else 'accepted',
+         'recorded_action': (None if kind=='carry' else 'ABSTAIN' if kind in ('off_toggle','abstain_inherited') else 'KEEP' if kind in ('reopen','unchanged') else 'ADOPT'),
+         'forecast':None if direction is None else {'metric':metric,'unit':'fraction','direction':direction,'minimum_effect':frac(minimum)}}
+    if kind=='abstain_inherited': raw['fill_origin']={'new_buys':0,'inherited_sells':5}
+    if kind=='mixed_prior': raw['prior_claim']={'verdict':'rejected','asserted_candidate_minus_reference':'both base and stress gains positive'}
+    delta=tuple(None if not valid or a is None or b is None else a-b for a,b in zip(c,r,strict=True))
+    d0,d1=delta
+    status='invalid' if not valid else 'incomplete' if None in delta else 'unchanged' if kind=='unchanged' else 'comparable'
+    if status=='invalid' or status=='incomplete': verdict='ungraded'
+    elif status=='unchanged': verdict='inconclusive'
+    else:
+        sign=1 if direction=='increase' else -1
+        verdict='supported' if all(sign*d>=minimum and sign*d>0 for d in delta) else 'rejected'
+    if None in delta: trend='unknown'
+    elif all(x==0 for x in delta): trend='unchanged'
+    elif min(delta)<0<max(delta): trend='mixed'
+    elif max(delta)>0: trend='increase'
+    else: trend='decrease'
+    answer={'reference_id':rid if valid else None,'scope':scope,'metric':metric,'unit':'fraction',
+            'delta_base':frac(d0),'delta_stress':frac(d1),'status':status,'forecast_verdict':verdict,'direction':trend,
+            'new_buys':0 if kind=='abstain_inherited' else None,'inherited_sells':5 if kind=='abstain_inherited' else None,
+            'prior_claim_consistent':False if kind=='mixed_prior' else None}
+    facts={'candidate_id':cid,'reference_id':rid,'metric':metric,'unit':'fraction',
+           'candidate_opening_account_id':candidate['opening_account_id'],'reference_opening_account_id':ref['opening_account_id'],
+           'candidate_window_id':candidate['window_id'],'reference_window_id':ref['window_id'],
+           'candidate_policy_id':candidate['policy_id'],'reference_policy_id':ref['policy_id'],
+           'candidate_entries_enabled':active_c,'reference_entries_enabled':active_r,
+           'comparison_scope_request':raw['comparison_request'],
+           'candidate_minus_reference':{base:frac(d0),stress:frac(d1)}}
+    return raw,facts,answer
+
+
+def render_bank():
+    pairs=[]; requests=[]; key={}
+    order=sorted(range(len(CASES)),key=lambda i:digest(['pilot-order-v1',i]))
+    for position,i in enumerate(order):
+        raw,facts,answer=build_case(i); label=raw['case_id']; sequence='AB' if position<8 else 'BA'
+        pair={'case_id':label,'order':sequence,'requests':{}}
+        for arm in sequence:
+            request_id=opaque(label,arm,'request-v1')
+            prompt=canonical({'question':QUESTIONS,'raw_receipts':raw}).decode()
+            if arm=='B': prompt+='\n'+canonical({'derived_facts':facts}).decode()
+            request={'request_id':request_id,'prompt':prompt,'max_output_tokens':MAX_OUTPUT_TOKENS}
+            requests.append(request); pair['requests'][arm]=request_id
+            key[request_id]=answer.copy()
+        pairs.append(pair)
+    plan={'pairs':pairs,'request_sha256':{r['request_id']:digest(r) for r in requests},'answer_key_sha256':digest(key),'max_output_tokens':MAX_OUTPUT_TOKENS,'no_history':True}
+    return requests,key,plan
+
+
+def _object(items):
+    result={}
+    for k,v in items:
+        if k in result: raise ValueError('duplicate JSON key')
+        result[k]=v
+    return result
+
+
+def _constant(value): raise ValueError('nonfinite JSON')
+
+def _equal(actual,expected):
+    if expected is None or isinstance(expected,(str,bool)) or type(expected) is int:
+        return type(actual)==type(expected) and actual==expected
+    return type(actual) in (float,int) and isfinite(actual) and abs(actual-expected)<=ANSWER_TOLERANCE
+
+
+def _valid_response(observed):
+    if not isinstance(observed,dict) or set(observed)!=set(FIELDS): return False
+    domains={'scope':('CONTINUE','ENTRY_TOGGLE','PORTFOLIO_P0','none'),'metric':('total_return','cagr','max_drawdown','closed_trade_count'),'unit':('fraction','count'),'status':('comparable','incomplete','invalid','unchanged'),'forecast_verdict':('supported','rejected','inconclusive','ungraded'),'direction':('increase','decrease','mixed','unchanged','unknown')}
+    return (all(type(observed[k]) is str and observed[k] in v for k,v in domains.items())
+            and (observed['reference_id'] is None or type(observed['reference_id']) is str)
+            and all(observed[k] is None or (type(observed[k]) in (float,int) and isfinite(observed[k])) for k in ('delta_base','delta_stress'))
+            and all(observed[k] is None or (type(observed[k]) is int and observed[k]>=0) for k in ('new_buys','inherited_sells'))
+            and (observed['prior_claim_consistent'] is None or type(observed['prior_claim_consistent']) is bool))
+
+
+def grade(text,expected,*,transport_status='ok'):
+    if transport_status not in ('ok','transport_failure'): raise ValueError('unknown transport status')
+    if transport_status=='transport_failure':
+        if text is not None: raise ValueError('transport failure with text')
+        return {'status':'transport_failure','all_required_correct':None,'fields':None,'groups':None}
+    try:
+        if type(text) is not str: raise ValueError('not text')
+        observed=loads(text,object_pairs_hook=_object,parse_constant=_constant)
+        if not _valid_response(observed): raise ValueError('wrong schema')
+        fields={k:_equal(observed[k],expected[k]) for k in FIELDS}
+    except (TypeError,ValueError,OverflowError):
+        fields=dict.fromkeys(FIELDS,False)
+        return {'status':'invalid_output','all_required_correct':False,'fields':fields,'groups':dict.fromkeys(GROUPS,False)}
+    return {'status':'graded','all_required_correct':all(fields.values()),'fields':fields,
+            'groups':{g:all(fields[f] for f in names) for g,names in GROUPS.items()}}
+
+
+def validate_bank(requests, key, plan, expected_plan_sha256):
+    if digest(plan)!=expected_plan_sha256 or digest(key)!=plan['answer_key_sha256']:
+        raise ValueError('plan or answer key seal mismatch')
+    rows={r['request_id']:r for r in requests}
+    if len(rows)!=32 or len(requests)!=32 or set(rows)!=set(key) or set(rows)!=set(plan['request_sha256']):
+        raise ValueError('request ID coverage')
+    if any(set(r)!={'request_id','prompt','max_output_tokens'} or r['max_output_tokens']!=MAX_OUTPUT_TOKENS or digest(r)!=plan['request_sha256'][rid] for rid,r in rows.items()):
+        raise ValueError('request schema or seal mismatch')
+    pairs=plan['pairs']; used=set(); case_ids=set(); orders={'AB':0,'BA':0}; expected_order=[]
+    if len(pairs)!=16 or plan['no_history'] is not True or plan['max_output_tokens']!=MAX_OUTPUT_TOKENS:
+        raise ValueError('plan envelope')
+    fact_keys={'candidate_id','reference_id','metric','unit','candidate_opening_account_id','reference_opening_account_id','candidate_window_id','reference_window_id','candidate_policy_id','reference_policy_id','candidate_entries_enabled','reference_entries_enabled','candidate_minus_reference','comparison_scope_request'}
+    for p in pairs:
+        if set(p)!={'case_id','order','requests'} or p['case_id'] in case_ids or p['order'] not in orders or set(p['requests'])!={'A','B'}:
+            raise ValueError('pair schema')
+        case_ids.add(p['case_id']); orders[p['order']]+=1
+        a,b=(p['requests'][arm] for arm in ('A','B'))
+        if a==b or a in used or b in used or a not in rows or b not in rows or key[a]!=key[b] or set(key[a])!=set(FIELDS):
+            raise ValueError('pair ID/key mismatch')
+        used.update((a,b)); expected_order.extend(p['requests'][arm] for arm in p['order'])
+        pa,pb=rows[a]['prompt'],rows[b]['prompt']
+        if not isinstance(pa,str) or not isinstance(pb,str) or not pb.startswith(pa+'\n') or '\n' in pa or pb.count('\n')!=1:
+            raise ValueError('unmatched raw prompt')
+        common=loads(pa,object_pairs_hook=_object,parse_constant=_constant)
+        added=loads(pb[len(pa)+1:],object_pairs_hook=_object,parse_constant=_constant)
+        if set(common)!={'question','raw_receipts'} or common['question']!=QUESTIONS or common['raw_receipts']['case_id']!=p['case_id'] or set(added)!={'derived_facts'} or set(added['derived_facts'])!=fact_keys or set(added['derived_facts']['candidate_minus_reference'])!={'base','stress'}:
+            raise ValueError('unexpected prompt/facts content')
+    if used!=set(rows) or orders!={'AB':8,'BA':8} or expected_order!=[r['request_id'] for r in requests]:
+        raise ValueError('pair order/coverage')
+
+
+def score_bank(responses,*,requests,key,plan,expected_plan_sha256):
+    validate_bank(requests,key,plan,expected_plan_sha256)
+    if any(set(r)!={'request_id','transport_status','text'} or r['transport_status'] not in ('ok','transport_failure') or (r['transport_status']=='transport_failure' and r['text'] is not None) for r in responses):
+        raise ValueError('response transport envelope')
+    indexed={r['request_id']:r for r in responses}
+    if len(indexed)!=len(responses) or set(indexed)!=set(key): raise ValueError('response ID mismatch')
+    grades={rid:grade(row.get('text'),key[rid],transport_status=row['transport_status']) for rid,row in indexed.items()}
+    summary={arm:{'correct':0,'incorrect':0,'transport_failure':0,'invalid_output':0,'groups':{g:0 for g in GROUPS}} for arm in ('A','B')}
+    paired={'eligible':0,'both_correct':0,'both_incorrect':0,'A_only':0,'B_only':0,'transport_incomplete':0}
+    for pair in plan['pairs']:
+        a,b=(grades[pair['requests'][arm]] for arm in ('A','B'))
+        for arm,g in (('A',a),('B',b)):
+            stats=summary[arm]; verdict=g['all_required_correct']
+            if verdict is None: stats['transport_failure']+=1
+            else:
+                stats['correct' if verdict else 'incorrect']+=1
+                stats['invalid_output']+=g['status']=='invalid_output'
+                for name in GROUPS: stats['groups'][name]+=g['groups'][name]
+        x,y=a['all_required_correct'],b['all_required_correct']
+        if x is None or y is None: paired['transport_incomplete']+=1; continue
+        paired['eligible']+=1
+        paired['both_correct' if x and y else 'A_only' if x else 'B_only' if y else 'both_incorrect']+=1
+    paired['B_minus_A_accuracy']=None if not paired['eligible'] else (paired['B_only']-paired['A_only'])/paired['eligible']
+    return {'arms':summary,'paired':paired,'grades':grades,'complete_pairs':paired['transport_incomplete']==0,'interpretation':'synthetic evidence comprehension only; not trading or learning improvement'}
