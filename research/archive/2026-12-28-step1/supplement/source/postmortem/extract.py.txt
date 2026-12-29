@@ -1,0 +1,35 @@
+import sqlite3,json,csv,hashlib,collections
+from pathlib import Path
+out=Path('postmortem')
+rows=[];evidence={};hashes={}
+for n in ['1A','1B','2A','2B']:
+ j=Path(n+'/events.sqlite3');p=json.load(open(n+'-result.json'))
+ for f in [j,Path(n+'-result.json'),Path(n+'.json')]:hashes[str(f)]=hashlib.sha256(f.read_bytes()).hexdigest()
+ db=sqlite3.connect('file:'+str(j)+'?mode=ro&immutable=1',uri=True)
+ turns=[dict(calls=[],events=[]) for _ in range(7)]; evidence[n]=turns
+ for k,v in db.execute('select event_type,payload_json from events order by sequence'):
+  d=json.loads(v)
+  if k=='dispatch_intent':
+   i=d['request']['turn'];call={a:d[a] for a in ['call_id','agent','request']};turns[i]['calls'].append(call)
+  if k=='worker_settled':
+   assert d['call_id']==call['call_id'];call['response']=d['result']['response'];a=call['response'];call['unlisted_citations']=sorted(set(a['evidence_ids'])-set(call['request']['evidence_ids']))
+   if call['unlisted_citations']:print(n,i,call['unlisted_citations'])
+  if k in ['continuous_probe','continuous_committed','continuous_rejected_commitment','continuous_carried_forward']:turns[i]['events'].append([k,d])
+ for i,s in enumerate(p['settlements']):
+  if i:turns[i-1]['next_quarter']=s
+  for c in ['base','stress']:
+   r=p['account'][c];m=s['portfolio'][c]['metrics'];d=s['portfolio'][c]['diagnostics']
+   buys=[t for f,t in zip(r['fills'],r['continuity']['fill_intents'],strict=True) if s['start']<=f['date']<=s['end'] and f['side']=='BUY']
+   assert len(buys)==d['buy_fills']
+   fresh=sum(t['signal_date']>=s['start'] for t in buys)
+   carry=p['settlements'][i-1]['portfolio'][c]['diagnostics']['end_open_positions'] if i else 0
+   e=s.get('matched_entry_feedback',{})
+   row=dict(path=n,end=s['end'],cost=c,opening_positions=carry,fresh_buys=fresh,pending_buys=len(buys)-fresh,sells=d['sell_fills'],end_positions=d['end_open_positions'],mean_exposure=d['mean_close_exposure'],pnl=m['final_equity']-m['initial_equity'],**m,global_P0_return=s['fixed_p0'][c]['metrics']['total_return'])
+   for a in ['entries_on','entries_off']:
+    for field in ['total_return','max_window_drawdown']:row[a+'_'+field]=e[a][c][field] if e else None
+   rows.append(row)
+   if c=='base':print(n,i,carry,fresh,len(buys)-fresh,round(row['pnl']),end='; ')
+ print()
+with open(out/'quarters.csv','w') as f:
+ w=csv.DictWriter(f,fieldnames=rows[0]);w.writeheader();w.writerows(rows)
+for k,x in [('boundaries',evidence),('source-hashes',hashes)]:json.dump(x,open(out/(k+'.json'),'w'),indent=2)

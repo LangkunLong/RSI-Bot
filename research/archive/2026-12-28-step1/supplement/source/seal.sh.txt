@@ -1,0 +1,15 @@
+set -eu
+umask 077
+python -IB - <<'PY'
+from pathlib import Path
+import zipfile
+with zipfile.ZipFile('../<PILOT_DIR>/entry-origin-integration-candidate-corrected.zip') as old,zipfile.ZipFile('entry-v2.zip','x',8) as z:
+ diff=[]
+ for n in old.namelist():
+  b=(Path('candidate')/n).read_bytes()
+  if old.read(n)!=b:diff.append(n)
+  z.writestr(n,b)
+ assert set(diff)=={'core/price_volume_agents.py','core/selection/continuous.py'}
+PY
+sha256sum entry-v2.zip rsi*zip optional*json > pins
+env -i PATH=/usr/bin:/bin "$(command -v python)" -IB gate.py seal

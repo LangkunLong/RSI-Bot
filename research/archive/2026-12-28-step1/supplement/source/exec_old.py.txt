@@ -1,0 +1,31 @@
+import sys,sqlite3,pickle,json
+sys.path.insert(0,'<PILOT_ROOT>')
+import gate as g
+c=g.continuous
+db=sqlite3.connect('file:../<PILOT_DIR>/1B/events.sqlite3?immutable=1&mode=ro',uri=True)
+events=[(k,json.loads(v)) for k,v in db.execute('select event_type,payload_json from events order by sequence')]
+it=iter(events[1:])
+class Tape:
+ dispatches=0
+ def record(self,k,p):
+  kind,payload=next(it)
+  assert k==kind and g.m1.content_hash(payload)==g.m1.content_hash(p),k
+ def dispatch(self,id,r,a,*args):
+  assert next(it)[0]=='reserved'
+  kind,p=next(it)
+  assert kind=='dispatch_intent' and p['request']==r and p['agent']==a and p['call_id']==id
+  k,result=next(it)
+  assert k=='worker_settled' and next(it)[0]=='continuous_worker_receipt'
+  self.dispatches+=1
+  return result['result']
+p,w,ws,research=g._locked_inputs(g.D/'custody',g.D/'frozen_m1.json',g.D/'1B',optional_probes=True,recover_commitments=True)
+orig=c._request
+def req(*a,**kw):
+ try:return orig(*a,**kw)
+ except g.m1.CampaignBlocked as e:
+  assert 'displace' in str(e) and t.dispatches==4 and next(it,None)==None
+  with open('exec_state.bin','xb') as f:pickle.dump((a,kw,orig(*a,**dict(kw,entry_origin=None))),f)
+  print('old failure exact',e);sys.exit(0)
+c._request=req
+t=Tape()
+c._run(t,p,ws,w,research.agent,lambda end:g.load_existing_data(g.D/'custody'/end),None,None)
