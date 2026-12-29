@@ -1,0 +1,142 @@
+{
+  "original_public_base": "3ea83be696d6ca75c46e44421a94ae5d848d1ca1",
+  "archive_policy": "Inert source snapshots; exact_original=false marks archived redacted supplement or supplement notes/manifests. See supplement/README.md.",
+  "files": [
+    {
+      "path": "pilot/continuous.py.txt",
+      "source_path": "core/selection/continuous.py",
+      "phase": "pilot",
+      "sha256": "73f8605c2447cda28745022fff8d59a4883d1abb494f7fcbb5eb6e4bfd0e578a",
+      "bytes": 62811,
+      "exact_original": true
+    },
+    {
+      "path": "pilot/entry-origin.patch.txt",
+      "source_path": "entry-origin.patch",
+      "phase": "pilot",
+      "sha256": "ca8247f42f1ca8cd9cdcbd1d45628c50f6a5fe461e1572e42255ddf0f03f3599",
+      "bytes": 7371,
+      "exact_original": true
+    },
+    {
+      "path": "observer/entry_attribution.py.txt",
+      "source_path": "core/selection/entry_attribution.py",
+      "phase": "observer",
+      "sha256": "06d8cb665aae1d5c31055aeebef83145c2266bde29abff4bda3c825716a45e57",
+      "bytes": 13716,
+      "exact_original": true
+    },
+    {
+      "path": "fresh/continuous.py.txt",
+      "source_path": "core/selection/continuous.py",
+      "phase": "fresh",
+      "sha256": "b8fcba4d94b9ab056df6129d5f787a17eee34fe94a6bcc2bfac63c19f3742400",
+      "bytes": 63130,
+      "exact_original": true
+    },
+    {
+      "path": "fresh/price_volume_agents.py.txt",
+      "source_path": "core/price_volume_agents.py",
+      "phase": "fresh",
+      "sha256": "425b77a084a40eb5b6e82aeab0ec62675520699924921504026048a0f4b64574",
+      "bytes": 100649,
+      "exact_original": true
+    },
+    {
+      "path": "tests/test_price_volume_continuous.py.txt",
+      "source_path": "tests/test_price_volume_continuous.py",
+      "phase": "pilot-and-fresh",
+      "sha256": "3ac04cd97406d9be48a68e0e44912de0009ed7238b7aff2a1b0ae20ff8ccb13f",
+      "bytes": 58134,
+      "exact_original": true
+    },
+    {
+      "path": "tests/fixture-append.py.txt",
+      "source_path": "fixture-append.py",
+      "phase": "pilot-and-fresh",
+      "sha256": "5eb03d20bad4ed8b9d467152bea97389ccafe2eb00ff0e91049ff361dff365b0",
+      "bytes": 5287,
+      "exact_original": true
+    },
+    {
+      "path": "tests/test_entry_attribution.py.txt",
+      "source_path": "test_entry_attribution.py",
+      "phase": "observer",
+      "sha256": "30a1b3c5de7d2277424c0a7de34db7c9ab2027b248ad31bb8958cfb880a859d8",
+      "bytes": 12032,
+      "exact_original": true
+    },
+    {
+      "path": "supplement/source/ada_test.py.txt",
+      "source_path": "source/ada_test.py.txt",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "dbfff8a1bba1795e2350c35853630cf079bac98d881ee487f51ee9b3fe051168",
+      "bytes": 1640,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/source/exec_old.py.txt",
+      "source_path": "source/exec_old.py.txt",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "1de75d6a97990650b899593ab87c3e2460ff8bde2ebc54e398c1161eee642d62",
+      "bytes": 1335,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/source/exec_check.py.txt",
+      "source_path": "source/exec_check.py.txt",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "e8be87f156f2669d26455c6c60fa37d2622a6ffb94685819bb9ff667d239f65b",
+      "bytes": 2321,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/source/seal.sh.txt",
+      "source_path": "source/seal.sh.txt",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "2af4d9abf21f3143797c2dcb4b030607e76f87a83c495b2512df6fa72920fd9e",
+      "bytes": 547,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/source/checkpoint.py.txt",
+      "source_path": "source/checkpoint.py.txt",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "80596e1f59c99f43a362cf929a2037ec129c58fb3110b6268423924fce46dab4",
+      "bytes": 1627,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/source/postmortem/extract.py.txt",
+      "source_path": "source/postmortem/extract.py.txt",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "5e13b4f23899d5eff38ae80e59a9373ac07f7171ccbaa29fc07ff9572b1ac63f",
+      "bytes": 2511,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/ORIGINAL.sha256",
+      "source_path": "ORIGINAL.sha256",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "791f5a2d9ceaea4a8a0ab035a11c69fc709e53b44158cb292faa08836a907d41",
+      "bytes": 478,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/README.md",
+      "source_path": "README.md",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "6d742c4e4f86208178098bd58a52182e0abe009daec6b78d4a5788871234cff0",
+      "bytes": 3390,
+      "exact_original": false
+    },
+    {
+      "path": "supplement/SHA256SUMS",
+      "source_path": "SHA256SUMS",
+      "phase": "redacted-or-documentation-source-supplement",
+      "sha256": "1b9c90688f5c7f5dda967321a0dd48e1519117a1a7c8a2f580cc37ce0997926c",
+      "bytes": 702,
+      "exact_original": false
+    }
+  ]
+}

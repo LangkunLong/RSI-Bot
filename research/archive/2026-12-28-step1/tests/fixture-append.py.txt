@@ -1,0 +1,105 @@
+
+
+def test_entry_origin_request_is_additive_and_reserves_correction(monkeypatch):
+    from core import price_volume_agents as m1
+    from core.selection import continuous as c
+
+    settled = {"evidence_id": "settled"}
+    labels = {"accounts": {"portfolio": {"base": [0] * 8, "stress": [0] * 8}}, "probes": {}}
+    args = (m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE, 0, settled, [], c.P0, [], 1)
+    kwargs = dict(incumbent_entries_enabled=True, agent=m1.BASELINE_AGENT,
+                  optional_probes=True, recover_commitments=True)
+    a = c._request(*args, **kwargs)
+    b = c._request(*args, **kwargs, entry_origin=labels)
+    assert b["context_sha256"] == m1._context(b)["context_sha256"]
+    assert b["context_sha256"] != a["context_sha256"]
+    assert m1._context({k: v for k, v in b.items() if k != "entry_origin_v1"}) == a
+    ac = c._correction_request(a, "window:0:decision:1", "x" * c._CORRECTION_REASON_CHARS)
+    bc = c._correction_request(b, "window:0:decision:1", "x" * c._CORRECTION_REASON_CHARS)
+    assert bc["correction"]["original_context_sha256"] == b["context_sha256"]
+    assert bc["entry_origin_v1"] == b["entry_origin_v1"]
+    normalized = {k: v for k, v in bc.items() if k != "entry_origin_v1"}
+    normalized["correction"] = {**bc["correction"], "original_context_sha256": a["context_sha256"]}
+    assert m1._context(normalized) == ac
+    size = max(len(m1.canonical_json_bytes({"agent": kwargs["agent"], "request": req}))
+               for req in (a, ac))
+    monkeypatch.setattr(m1, "MAX_REQUEST_BYTES", size)
+    assert c._request(*args, **kwargs) == a
+    with pytest.raises(m1.CampaignBlocked, match="would displace"):
+        c._request(*args, **kwargs, entry_origin=labels)
+
+
+def test_entry_origin_keeps_optional_replay_results_and_labels_prior_pending(
+    tmp_path, price_volume_market_factory,
+):
+    import copy
+    from pathlib import Path
+    from core import price_volume_agents as m1
+    from core.price_volume_research import research_prefix_digest
+    from core.selection import continuous as c, entry_attribution
+
+    data = price_volume_market_factory(
+        sessions=220,
+        close_overrides={("BBB", 204): 43, ("AAA", 206): 22, ("AAA", 207): 22,
+                         ("AAA", 208): 26, ("AAA", 209): 26},
+        volume_overrides={("BBB", 204): 1800, ("AAA", 206): 1800},
+    )
+    sessions = data["sessions"]
+    windows = tuple(c.Window(part, research_prefix_digest(_prefix(data, part[-1]), part[-1]))
+                    for part in (sessions[200:205], sessions[205:210], sessions[210:215], sessions[215:220]))
+    plan = {"mode": c._OPTIONAL_FIXTURE_MODE, "max_dispatches": 9}
+
+    class Tape:
+        approval = None
+
+        def __init__(self):
+            self.events = []
+            self.requests = []
+
+        def next_kind(self):
+            return None
+
+        def record(self, kind, payload):
+            self.events.append((kind, copy.deepcopy(payload)))
+
+        def dispatch(self, call, req, *args):
+            self.requests.append((call, copy.deepcopy(req)))
+            action = "PROBE" if req["turn"] == 1 and req["probe_slot"] == 1 else "ABSTAIN"
+            return _optional_response(req, action)
+
+    def run(extra):
+        tape = Tape()
+        spec = {**plan, **extra}
+        result = c._run(tape, {**spec, "plan_sha256": m1.content_hash(spec)}, windows,
+                        sessions[:200], m1.BASELINE_AGENT, lambda end: _prefix(data, end), None, tmp_path)
+        return tape, result
+
+    a, ar = run({})
+    b, br = run({"entry_origin_feedback": {
+        "version": "entry-origin/v1",
+        "observer_sha256": m1.file_hash(Path(entry_attribution.__file__)),
+    }})
+    assert [key for key, _ in a.requests] == [key for key, _ in b.requests]
+    for (_, old), (_, new) in zip(a.requests, b.requests, strict=True):
+        assert old == m1._context({k: v for k, v in new.items() if k != "entry_origin_v1"})
+    for field in ("settlements", "settlement_sha256", "account", "account_sha256",
+                  "fixed_p0", "fixed_p0_sha256"):
+        assert ar[field] == br[field]
+    same_call = {old["context_sha256"]: new["context_sha256"]
+                 for (_, old), (_, new) in zip(a.requests, b.requests, strict=True)}
+    for old, new in zip(ar["commitments"], br["commitments"], strict=True):
+        expected = copy.deepcopy(old)
+        assert new["choice"]["context_sha256"] == same_call[old["choice"]["context_sha256"]]
+        expected["choice"]["context_sha256"] = new["choice"]["context_sha256"]
+        assert expected == new
+    assert [event for event in a.events if event[0] == "continuous_probe"] == [
+        event for event in b.events if event[0] == "continuous_probe"
+    ], "Only use scripted predictions, not new decisions, in the parity fixture"
+    first, second = [r for _, r in b.requests if r["turn"] == 1]
+    assert first["entry_origin_v1"]["accounts"]["portfolio"]["base"][:2] == [0, 1]
+    assert first["entry_origin_v1"]["accounts"]["entries_on"]["base"][:2] == [1, 1]
+    assert not first["entry_origin_v1"]["probes"]
+    assert list(second["entry_origin_v1"]["probes"]) == ["window:1:probe:1"]
+
+    with pytest.raises(m1.CampaignBlocked, match="unlocked"):
+        run({"entry_origin_feedback": {"version": "entry-origin/v1", "observer_sha256": "0" * 64}})

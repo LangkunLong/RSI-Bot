@@ -1,0 +1,228 @@
+"""Evidence-only attribution for sealed continuous simulator receipts.
+
+No new simulations, choices, policy scoring or provider calls. Unknown is explicit.
+Window starts at activation close; earlier-close orders filled at opening are inherited.
+Current-activation entry means executed entry, not proof of discovery or profitability.
+"""
+from collections import Counter
+from datetime import date
+from math import isfinite
+import hashlib
+import json
+
+COSTS = ("base", "stress")
+
+
+def _day(value):
+    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+        raise ValueError("invalid date")
+    return value
+
+
+def _counts(q):
+    m = q.get("metrics", q)
+    d = q.get("diagnostics", q)
+    b, s, c = d.get("buy_fills"), d.get("sell_fills"), m.get("closed_trade_count")
+    if q.get("status", "complete") != "complete" or any(type(x) is not int or x < 0 for x in (b, s, c)) or s != c:
+        raise ValueError("incomplete or inconsistent window counts")
+    return b, s, c
+
+
+def _economic(q, matched, cost, expected_permission=None, expected_policy_hash=None):
+    # This is an account-level contrast from existing matched receipt, NOT lot credit.
+    if not isinstance(matched, dict):
+        return {"status": "unavailable"}
+    try:
+        on, off = matched["entries_on"][cost], matched["entries_off"][cost]
+        permission = matched["factual_entries_enabled"]
+        if type(permission) is not bool:
+            raise ValueError("invalid permission")
+        if expected_permission is not None and (type(expected_permission) is not bool or permission is not expected_permission):
+            raise ValueError("factual permission mismatch")
+        reported_hash = matched.get("policy_hash")
+        if reported_hash is not None and (not isinstance(reported_hash, str) or len(reported_hash) != 64 or any(ch not in "0123456789abcdef" for ch in reported_hash)):
+            raise ValueError("invalid policy hash")
+        if expected_policy_hash is not None and reported_hash is not None and expected_policy_hash != reported_hash:
+            raise ValueError("factual policy mismatch")
+        identity = "matches_supplied_policy_hash" if expected_policy_hash is not None and reported_hash is not None else "unverified"
+        factual = on if permission else off
+        m = q.get("metrics", q)
+        buy, _, sold = _counts(q)
+        if (factual["buy_fills"], factual["closed_trades"]) != (buy, sold):
+            raise ValueError("factual counts mismatch")
+        for row in (on, off):
+            for key in ("buy_fills", "closed_trades"):
+                if type(row[key]) is not int or row[key] < 0:
+                    raise ValueError("invalid matched count")
+            for key in ("total_return", "max_window_drawdown"):
+                if type(row[key]) not in (float, int) or not isfinite(row[key]):
+                    raise ValueError("invalid metric")
+            if row["total_return"] < -1 or not 0 <= row["max_window_drawdown"] <= 1:
+                raise ValueError("implausible matched metric")
+            if "mean_close_exposure" in row and (type(row["mean_close_exposure"]) not in (int, float) or not isfinite(row["mean_close_exposure"]) or not 0 <= row["mean_close_exposure"] <= 1):
+                raise ValueError("invalid exposure")
+        factual_exposure = q.get("diagnostics", q).get("mean_close_exposure")
+        if factual_exposure is not None and factual.get("mean_close_exposure") != factual_exposure:
+            raise ValueError("factual exposure mismatch")
+        if (factual["total_return"], factual["max_window_drawdown"]) != (m["total_return"], m["max_drawdown"]):
+            raise ValueError("factual metrics mismatch")
+        return {"status": "recorded_entry_contrast", "origin_attribution": "not established by aggregate receipt",
+                "opening_equivalence": "reported by source; not independently verified from aggregate",
+                "policy_identity": identity, "permission_identity": "matches_supplied_permission" if expected_permission is not None else "unverified",
+                "factual_entries_enabled": permission, "entries_on_return": on["total_return"],
+                "entries_off_return": off["total_return"], "on_minus_off_return": on["total_return"] - off["total_return"],
+                "entries_on_drawdown": on["max_window_drawdown"], "entries_off_drawdown": off["max_window_drawdown"]}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {"status": "unknown", "reason": "matched receipt missing or inconsistent with factual summary"}
+
+
+def _summary(q, matched, cost, expected_permission=None, expected_policy_hash=None):
+    try:
+        b, s, c = _counts(q)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {"status": "unknown", "reason": "missing or inconsistent aggregate counts"}
+    return {"status": "aggregate_bounds_only", "buy_fills": b, "sell_fills": s, "closed_trades": c,
+            "current_activation_buy_bounds": [0, b], "current_activation_closed_bounds": [0, min(b, c)],
+            "inherited_closed_bounds": [max(0, c - b), c],
+            "current_activation_executed_entry_evidence": False if b == 0 else None,
+            "exit_rule_attribution": "unknown",
+            "matched_entry_economics": _economic(q, matched, cost, expected_permission, expected_policy_hash)}
+
+
+def audit_summary(first, end, quarter_portfolio, matched_entry_feedback=None, *,
+                  expected_permission=None, expected_policy_hash=None):
+    if _day(first) > _day(end):
+        raise ValueError("window reversed")
+    return {"window": [first, end], "costs": {cost: _summary(quarter_portfolio.get(cost, {}), matched_entry_feedback, cost, expected_permission, expected_policy_hash)
+                                             for cost in COSTS}}
+
+
+def _full(first, end, policy, allow_entries, row, q, cost):
+    if row["status"] != "complete" or row["end"] != end or _day(row["start"]) > first:
+        raise ValueError("need exact sealed evaluator prefix")
+    if row["scenario"]["scenario_id"] != cost:
+        raise ValueError("cost scenario mismatch")
+    cont = row["continuity"]
+    if cont["active_policy"] != policy or type(allow_entries) is not bool or cont["allow_entries"] is not allow_entries:
+        raise ValueError("activation identity mismatch")
+    fills, intents, closed = row["fills"], cont["fill_intents"], row["metrics"]["closed_trades"]
+    if len(fills) != len(intents) or row["metrics"]["closed_trade_count"] != len(closed):
+        raise ValueError("incomplete fill or lot lineage")
+    marks = row["daily_equity"]
+    dates = [_day(m["date"]) for m in marks]
+    if dates != sorted(set(dates)) or not dates or dates[0] != row["start"] or dates[-1] != end or first not in dates:
+        raise ValueError("invalid sealed valuation path")
+    date_index = {d: ix for ix, d in enumerate(dates)}
+    buy, sell, current_exits, skipped, exit_reasons = Counter(), Counter(), Counter(), Counter(), Counter()
+    precalendar = 0
+    lots, ids, pairs = {}, set(), []
+    last = ""
+    opened_today, sold_today = set(), set()
+    for f, i in zip(fills, intents, strict=True):
+        day, sig = _day(f["date"]), _day(i["signal_date"])
+        t, side = f["ticker"], f["side"]
+        if not (last <= day <= end and sig < day) or (t, side) != (i["ticker"], i["side"]):
+            raise ValueError("fill/intent chronology or identity mismatch")
+        if i["intent_id"] != f"{sig}:{side}:{t}" or i["intent_id"] in ids or not isinstance(i["policy"], dict):
+            raise ValueError("invalid intent identity")
+        if day not in date_index:
+            raise ValueError("fill outside sealed session calendar")
+        ix = date_index[day]
+        if ix and sig != dates[ix - 1]:
+            raise ValueError("signal not preceding session")
+        if not ix:
+            precalendar += 1
+        if day != last:
+            opened_today.clear()
+            sold_today.clear()
+        ids.add(i["intent_id"])
+        last = day
+        if sig >= first and (i["policy"] != policy or (side == "BUY" and not allow_entries)):
+            raise ValueError("intent contradicts current activation")
+        if side == "BUY":
+            if t in lots or t in sold_today:
+                raise ValueError("duplicate held ticker or same-open reentry")
+            opened_today.add(t)
+            cohort = ("inherited_position" if day < first else
+                      "warmup_pending_entry_unverified" if not ix else
+                      "inherited_pending_entry" if sig < first else "current_activation_entry")
+            lots[t] = (day, cohort)
+            if day >= first:
+                buy[cohort] += 1
+        elif side == "SELL":
+            if t in opened_today:
+                raise ValueError("same-open exit of fresh buy")
+            sold_today.add(t)
+            entry, cohort = lots.pop(t)
+            if len(pairs) >= len(closed):
+                raise ValueError("missing closure lot")
+            trade = closed[len(pairs)]
+            pairs.append((t, entry, day))
+            if day >= first:
+                sell[cohort] += 1
+                timing = "prior_pending_exit" if sig < first else "current_activation_exit_signal"
+                current_exits[timing] += 1
+                reason = trade.get("exit_reason")
+                reason = reason if isinstance(reason, str) and reason else "unknown"
+                kind = ("mandatory_membership_or_regime" if reason in ("membership_removed", "market_regime_off") else
+                        "trailing_low_policy_condition" if reason == "prior_low_break" else "unknown")
+                exit_reasons[(cohort, timing, reason, kind)] += 1
+        else:
+            raise ValueError("unsupported side")
+    if pairs != [(t["ticker"], t["entry_date"], t["exit_date"]) for t in closed]:
+        raise ValueError("closure lot mismatch")
+    if len(lots) != len(row["open_positions"]) or {t: v[0] for t, v in lots.items()} != {p["ticker"]: p["entry_date"] for p in row["open_positions"]}:
+        raise ValueError("open lot mismatch")
+    ix = date_index[first]
+    opening = marks[ix-1]["equity"] if ix else row["metrics"]["initial_equity"]
+    closing = marks[-1]["equity"]
+    if any(type(value) not in (int, float) or not isfinite(value) or value <= 0 for value in (opening, closing)):
+        raise ValueError("invalid opening or closing equity")
+    m = q.get("metrics", q)
+    if (opening, closing, closing / opening - 1.0) != (m["initial_equity"], m["final_equity"], m["total_return"]):
+        raise ValueError("valuation facts do not reconcile")
+    b, s, c = _counts(q)
+    if (sum(buy.values()), sum(sell.values())) != (b, s):
+        raise ValueError("window summary does not reconcile")
+    for e in row["skipped_entries"]:
+        d = _day(e["date"])
+        if d not in date_index:
+            raise ValueError("skip outside sealed session calendar")
+        if d >= first:
+            skipped[e["reason"]] += 1
+    uncertain = buy["warmup_pending_entry_unverified"] or sell["warmup_pending_entry_unverified"]
+    return {"status": "lineage_with_unverified_warmup" if uncertain else "complete_lineage",
+            "prefix_precalendar_intents_unverified": precalendar,
+            "buy_fills_by_entry_origin": dict(sorted((k, v) for k, v in buy.items() if v)),
+            "closed_trades_by_entry_origin": dict(sorted((k, v) for k, v in sell.items() if v)),
+            "open_positions_by_entry_origin": dict(sorted(Counter(v[1] for v in lots.values()).items())),
+            "exit_signals_by_activation": dict(sorted(current_exits.items())),
+            "exit_reasons": [{"entry_origin": cohort, "exit_signal_activation": timing, "observed_reason": reason,
+                              "reason_class": kind, "count": count}
+                             for (cohort, timing, reason, kind), count in sorted(exit_reasons.items())],
+            "exit_signal_note": "attribution of recorded timing and trigger, not causal effect of exit policy",
+            "current_activation_executed_entry_evidence": buy["current_activation_entry"] > 0,
+            "current_activation_closed_count": sell["current_activation_entry"],
+            "skipped_entries_by_reason": dict(sorted(skipped.items())), "skipped_origin": "unknown"}
+
+
+def audit_full(first, end, policy, allow_entries, rows, quarter_portfolio, matched_entry_feedback=None):
+    policy_hash = hashlib.sha256((json.dumps(policy, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")).hexdigest()
+    result = audit_summary(first, end, quarter_portfolio, matched_entry_feedback,
+                           expected_permission=allow_entries, expected_policy_hash=policy_hash)
+    for cost in COSTS:
+        base = result["costs"][cost]
+        try:
+            detail = _full(first, end, policy, allow_entries, rows[cost], quarter_portfolio[cost], cost)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            base["lineage"] = {"status": "unknown", "reason": str(exc)}
+        else:
+            base["lineage"] = detail
+            base["status"] = detail["status"]
+            b = detail["buy_fills_by_entry_origin"].get("current_activation_entry", 0)
+            c = detail["current_activation_closed_count"]
+            old = base["closed_trades"] - c
+            uncertain = detail["closed_trades_by_entry_origin"].get("warmup_pending_entry_unverified", 0)
+            base.update(current_activation_buy_bounds=[b, b], current_activation_closed_bounds=[c, c],
+                        inherited_closed_bounds=[old - uncertain, old], current_activation_executed_entry_evidence=b > 0)
+    return result

@@ -1,0 +1,38 @@
+from pathlib import Path
+import sys
+sys.path[:0]=[str(Path(__file__).parent/'candidate'),'<PUBLIC_CHECKOUT>']
+from core.selection import continuous as c
+m=c.m1
+agent=m.BASELINE_AGENT
+def packet(n,extra=None):
+    return c._request(m.CONTINUOUS_NATIVE_OPTIONAL_PHASE,0,{'evidence_id':'settled','padding':'p'*n},[],c.P0,[],1,incumbent_entries_enabled=True,agent=agent,optional_probes=True,recover_commitments=True,entry_origin=extra)
+def size(req):
+    return len(m.canonical_json_bytes({'agent':agent,'request':req}))
+def correction(req):
+    return c._correction_request(req,'window:0:decision:1','x'*c._CORRECTION_REASON_CHARS)
+def largest(req):
+    return max(size(req),size(correction(req)))
+def blocked(f):
+    try:f()
+    except m.CampaignBlocked:return
+    raise AssertionError
+n=16384-largest(packet(0))
+a=packet(n)
+assert largest(a)==16384
+blocked(lambda:packet(n+1))
+labels={'accounts':{'portfolio':{'base':[None,0,1],'stress':[1,0,None]}},'probes':{},'padding':''}
+labels['padding']='a'*(4096-(size(packet(n,labels))-size(a)))
+b=packet(n,labels)
+assert largest(b)==20480
+assert m._context({k:v for k,v in b.items() if k!='entry_origin_v1'})==a
+ac,bc=map(correction,(a,b))
+assert m._continuous_origin_fits(agent,b) and m._continuous_origin_fits(agent,bc)
+assert bc.pop('entry_origin_v1')==b['entry_origin_v1']
+assert bc['correction']['original_context_sha256']==b['context_sha256']
+bc['correction']['original_context_sha256']=a['context_sha256']
+assert m._context(bc)==ac
+labels['padding']+='a'
+blocked(lambda:packet(n,labels))
+blocked(lambda:packet(0,labels))
+assert m.MAX_REQUEST_BYTES==16384
+print('PASS',largest(a),largest(b))

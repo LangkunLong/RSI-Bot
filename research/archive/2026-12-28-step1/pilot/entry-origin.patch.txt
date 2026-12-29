@@ -1,0 +1,150 @@
+--- a/core/selection/continuous.py
++++ b/core/selection/continuous.py
+@@ -498,9 +498,68 @@
+ 
+ 
+-def _probe_metrics(data, schedule, window, start, end, boundary, policy):
++def _probe_metrics(data, schedule, window, start, end, boundary, policy, *, observe=None):
+     edited = (*schedule[:-1], PolicyActivation(window.sessions[0], policy))
+-    return _window_metrics(_evaluate(data, edited, start, end, boundary), window)
++    rows = _evaluate(data, edited, start, end, boundary)
++    metrics = _window_metrics(rows, window)
++    if observe is not None:
++        observe(edited[-1], rows, metrics)
++    return metrics
+ 
+ 
++def _entry_origin_auditor(plan):
++    if "entry_origin_feedback" not in plan:
++        return None
++    from core.selection import entry_attribution
++
++    spec = plan["entry_origin_feedback"]
++    if (
++        plan["mode"] not in (NATIVE_RECOVERY_MODE, _OPTIONAL_FIXTURE_MODE)
++        or spec != {"version": "entry-origin/v1",
++                    "observer_sha256": m1.file_hash(Path(entry_attribution.__file__))}
++        or plan["plan_sha256"] != m1.content_hash({
++            key: value for key, value in plan.items() if key != "plan_sha256"
++        })
++    ):
++        raise m1.CampaignBlocked("unlocked entry-origin feedback treatment")
++    return entry_attribution.audit_full
++
++
++_ENTRY_ORIGIN_COLUMNS = (
++    "in_window_generated_buy_fills", "older_pending_buy_fills", "unverified_warmup_buy_fills",
++    "in_window_generated_entry_lots_closed", "inherited_lots_closed", "unverified_warmup_lots_closed",
++    "inherited_lot_closes_from_in_window_trailing_low_signals",
++    "inherited_lot_closes_from_in_window_membership_or_regime_signals",
++)
++
++
++def _entry_origin_counts(audit, window, active, rows, metrics):
++    detail = audit(window.sessions[0], window.sessions[-1], active.policy.settings(),
++                   active.allow_entries, rows, metrics)
++    counts = {}
++    for cost, observed in detail["costs"].items():
++        row = observed["lineage"]
++        if row["status"] not in ("complete_lineage", "lineage_with_unverified_warmup"):
++            counts[cost] = None
++            continue
++        buy, closed = row["buy_fills_by_entry_origin"], row["closed_trades_by_entry_origin"]
++        inherited = ("inherited_position", "inherited_pending_entry")
++        exit_counts = Counter()
++        for exit_row in row["exit_reasons"]:
++            if (exit_row["entry_origin"] in inherited
++                    and exit_row["exit_signal_activation"] == "current_activation_exit_signal"):
++                exit_counts[exit_row["reason_class"]] += exit_row["count"]
++        counts[cost] = [
++            buy.get("current_activation_entry", 0),
++            buy.get("inherited_pending_entry", 0),
++            buy.get("warmup_pending_entry_unverified", 0),
++            closed.get("current_activation_entry", 0),
++            sum(closed.get(origin, 0) for origin in inherited),
++            closed.get("warmup_pending_entry_unverified", 0),
++            exit_counts["trailing_low_policy_condition"],
++            exit_counts["mandatory_membership_or_regime"],
++        ]
++    return counts
++
++
+ def _entry_feedback(
+     active: PolicyActivation, factual: dict[str, Any], alternative: dict[str, Any],
+@@ -555,5 +614,5 @@
+     incumbent: PolicySpec, probes: list[dict[str, Any]], slot: int | None = None,
+     *, incumbent_entries_enabled: bool, agent: dict[str, Any], optional_probes: bool = False,
+-    recover_commitments: bool = False,
++    recover_commitments: bool = False, entry_origin=None,
+ ) -> dict[str, Any]:
+     # No plan digest, future calendar, filenames, data/availability counts or
+@@ -710,4 +769,18 @@
+     if not fits():
+         raise m1.CampaignBlocked("required continuous evidence exceeds the frozen 16 KiB limit")
++    if entry_origin is not None:
++        # Finalize the unchanged control packet (including its pruning) first.
++        # Reject overflow instead of dropping old evidence or silently dropping treatment.
++        labels = json.loads(m1.canonical_json_bytes({
++            "columns": _ENTRY_ORIGIN_COLUMNS,
++            "limits": "Counts in the settled window for existing base/stress rows. "
++                      "Null means lineage unverified. Entry origin uses signal timing. "
++                      "Exit trigger counts are descriptive, not causal effects. "
++                      "Executed fills do not establish profitability or count all opportunities.",
++            **entry_origin,
++        }))
++        request = m1._context({**request, "entry_origin_v1": labels})
++        if not fits():
++            raise m1.CampaignBlocked("entry-origin feedback would displace existing request evidence")
+     return request
+ 
+@@ -874,4 +947,5 @@
+     native_optional = recovery or plan["mode"] == NATIVE_OPTIONAL_MODE
+     optional = native_optional or plan["mode"] == _OPTIONAL_FIXTURE_MODE
++    audit_origin = _entry_origin_auditor(plan)
+     start = windows[0].sessions[0]
+     schedule = (PolicyActivation(start, P0),)
+@@ -967,4 +1041,15 @@
+             break
+ 
++        entry_origin = None
++        if audit_origin is not None:
++            accounts = {
++                "portfolio": _entry_origin_counts(audit_origin, window, active, results, measured),
++                "fixed_p0": _entry_origin_counts(audit_origin, window, control_schedule[-1], control, baseline),
++            }
++            if entry_alternative is not None:
++                accounts["entries_off" if active.allow_entries else "entries_on"] = _entry_origin_counts(
++                    audit_origin, window, alternate_schedule[-1], alternate, entry_alternative,
++                )
++            entry_origin = {"accounts": accounts, "probes": {}}
+         incumbent = schedule[-1].policy
+         probes = []
+@@ -979,5 +1064,5 @@
+                 index, settled, history, incumbent, probes, slot,
+                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
+-                recover_commitments=recovery,
++                recover_commitments=recovery, entry_origin=entry_origin,
+             )
+             used = slot
+@@ -1022,5 +1107,13 @@
+                     else:
+                         parent_metrics = _probe_metrics(*args, parent)
+-                    candidate_metrics = _probe_metrics(*args, candidate)
++                    if entry_origin is None:
++                        candidate_metrics = _probe_metrics(*args, candidate)
++                    else:
++                        def observe(proposed, rows, metrics):
++                            entry_origin["probes"][evidence_id] = _entry_origin_counts(
++                                audit_origin, window, proposed, rows, metrics,
++                            )
++
++                        candidate_metrics = _probe_metrics(*args, candidate, observe=observe)
+                     score = research_utility(baseline, candidate_metrics)
+                     field = next(iter(raw["changes"]))
+@@ -1043,5 +1136,5 @@
+                 "continuous_commit", index, settled, history, incumbent, probes,
+                 incumbent_entries_enabled=schedule[-1].allow_entries, agent=agent, optional_probes=optional,
+-                recover_commitments=recovery,
++                recover_commitments=recovery, entry_origin=entry_origin,
+             )
+             used = _MAX_PROBE_ATTEMPTS + 1

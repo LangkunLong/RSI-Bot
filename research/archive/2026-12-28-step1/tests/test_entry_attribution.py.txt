@@ -1,0 +1,194 @@
+import copy
+import json
+import unittest
+from entry_attribution import audit_full, audit_summary, COSTS
+
+FIRST, END = "2023-10-02", "2023-10-06"
+P = {"breakout_sessions": 20, "volume_multiplier": 1.5, "exit_sessions": 10}
+
+
+def fixture(events, allowed=True, skipped=None):
+    # All intents deliberately use the same policy, including the previous activation.
+    fills, intents, trades, lots = [], [], [], {}
+    for sig, day, side, t in events:
+        fills.append({"date": day, "side": side, "ticker": t})
+        intents.append({"intent_id": f"{sig}:{side}:{t}", "signal_date": sig, "side": side, "ticker": t, "policy": P.copy()})
+        if side == "BUY":
+            lots[t] = day
+        else:
+            trades.append({"ticker": t, "entry_date": lots.pop(t), "exit_date": day,
+                           "exit_reason": "market_regime_off" if t == "OLD" else "prior_low_break"})
+    rows, quarters = {}, {}
+    for cost in COSTS:
+        closing = 102.0 if cost == "base" else 101.0
+        rows[cost] = copy.deepcopy({
+            "start": "2023-09-27", "end": END, "status": "complete", "scenario": {"scenario_id": cost},
+            "fills": fills, "continuity": {"active_policy": P, "allow_entries": allowed, "fill_intents": intents},
+            "metrics": {"closed_trades": trades, "closed_trade_count": len(trades), "initial_equity": 100.0},
+            "open_positions": [{"ticker": t, "entry_date": d} for t, d in lots.items()],
+            "daily_equity": [{"date": d, "equity": closing if d == END else 100.0} for d in
+                             ("2023-09-27", "2023-09-28", "2023-09-29", FIRST,
+                              "2023-10-03", "2023-10-04", "2023-10-05", END)],
+            "skipped_entries": skipped or [],
+        })
+        n = sum(f["side"] == "SELL" and f["date"] >= FIRST for f in fills)
+        quarters[cost] = {"status": "complete", "metrics": {"closed_trade_count": n, "initial_equity": 100.0,
+                          "final_equity": closing, "total_return": closing / 100.0 - 1.0, "max_drawdown": 0.01},
+                          "diagnostics": {"buy_fills": sum(f["side"] == "BUY" and f["date"] >= FIRST for f in fills),
+                                          "sell_fills": n}}
+    return rows, quarters
+
+
+class AttributionTest(unittest.TestCase):
+    def run_audit(self, events, allowed=True, skipped=None):
+        rows, q = fixture(events, allowed, skipped)
+        before = json.dumps([rows, q], sort_keys=True)
+        out = audit_full(FIRST, END, P, allowed, rows, q)
+        self.assertEqual(json.dumps([rows, q], sort_keys=True), before)
+        self.assertEqual(out["costs"]["base"]["status"], "complete_lineage")
+        self.assertEqual(out["costs"]["stress"]["status"], "complete_lineage")
+        return out["costs"]["base"]
+
+    def test_inherited_pending_and_new_same_policy(self):
+        out = self.run_audit([
+            ("2023-09-27", "2023-09-28", "BUY", "OLD"),
+            ("2023-09-29", FIRST, "SELL", "OLD"),
+            ("2023-09-29", FIRST, "BUY", "PENDING"),
+            (FIRST, "2023-10-03", "BUY", "NEW"),
+            ("2023-10-03", "2023-10-04", "SELL", "PENDING"),
+            ("2023-10-05", END, "SELL", "NEW"),
+        ])
+        self.assertEqual(out["current_activation_buy_bounds"], [1, 1])
+        self.assertEqual(out["current_activation_closed_bounds"], [1, 1])
+        self.assertEqual(out["inherited_closed_bounds"], [2, 2])
+        self.assertEqual(out["lineage"]["exit_signals_by_activation"], {"current_activation_exit_signal": 2, "prior_pending_exit": 1})
+
+    def test_inherited_closures_only_and_abstention(self):
+        out = self.run_audit([("2023-09-27", "2023-09-28", "BUY", "OLD"),
+                              (FIRST, "2023-10-03", "SELL", "OLD")], False)
+        self.assertFalse(out["current_activation_executed_entry_evidence"])
+        self.assertEqual(out["inherited_closed_bounds"], [1, 1])
+        self.assertEqual(out["lineage"]["exit_signals_by_activation"], {"current_activation_exit_signal": 1})
+        self.assertEqual(out["lineage"]["exit_reasons"][0]["reason_class"], "mandatory_membership_or_regime")
+        self.assertEqual(out["lineage"]["exit_reasons"][0]["observed_reason"], "market_regime_off")
+
+    def test_prior_pending_buy_preserved_when_abstaining(self):
+        out = self.run_audit([("2023-09-29", FIRST, "BUY", "PENDING")], False)
+        self.assertFalse(out["current_activation_executed_entry_evidence"])
+        self.assertEqual(out["lineage"]["open_positions_by_entry_origin"], {"inherited_pending_entry": 1})
+
+    def test_new_open_not_closed_and_capacity(self):
+        out = self.run_audit([(FIRST, "2023-10-03", "BUY", "NEW")], skipped=[{"date": "2023-10-03", "reason": "position_limit"}])
+        self.assertTrue(out["current_activation_executed_entry_evidence"])
+        self.assertEqual(out["current_activation_closed_bounds"], [0, 0])
+        self.assertEqual(out["lineage"]["open_positions_by_entry_origin"], {"current_activation_entry": 1})
+        self.assertEqual(out["lineage"]["skipped_entries_by_reason"], {"position_limit": 1})
+        self.assertEqual(out["lineage"]["skipped_origin"], "unknown")
+
+    def test_zero_entries_valid(self):
+        out = self.run_audit([], False, [{"date": FIRST, "reason": "position_limit"}])
+        self.assertEqual(out["current_activation_buy_bounds"], [0, 0])
+        self.assertEqual(out["current_activation_closed_bounds"], [0, 0])
+
+    def test_missing_intent_and_future_and_bad_cost_are_not_guessed(self):
+        rows, q = fixture([(FIRST, "2023-10-03", "BUY", "NEW")])
+        del rows["base"]["continuity"]["fill_intents"]
+        rows["stress"]["end"] = "2023-10-09"
+        out = audit_full(FIRST, END, P, True, rows, q)
+        for cost in COSTS:
+            self.assertEqual(out["costs"][cost]["lineage"]["status"], "unknown")
+            self.assertIsNone(out["costs"][cost]["current_activation_executed_entry_evidence"])
+        rows, q = fixture([])
+        rows["base"]["scenario"]["scenario_id"] = "stress"
+        self.assertEqual(audit_full(FIRST, END, P, True, rows, q)["costs"]["base"]["lineage"]["status"], "unknown")
+
+    def test_future_perturbation_cannot_be_treated_as_current_prefix(self):
+        rows, q = fixture([(FIRST, "2023-10-03", "BUY", "NEW")])
+        old = audit_full(FIRST, END, P, True, rows, q)
+        future = copy.deepcopy(rows)
+        future["base"]["daily_equity"].append({"date": "2023-10-09", "equity": 1000.0})
+        new = audit_full(FIRST, END, P, True, future, q)
+        self.assertEqual(new["costs"]["base"]["lineage"]["status"], "unknown")
+        self.assertEqual(old["costs"]["stress"], new["costs"]["stress"])
+        self.assertEqual(old, audit_full(FIRST, END, P, True, rows, q))
+
+    def test_malformed_lot(self):
+        rows, q = fixture([("2023-09-27", "2023-09-28", "BUY", "OLD"),
+                           (FIRST, "2023-10-03", "SELL", "OLD")])
+        rows["base"]["metrics"]["closed_trades"][0]["entry_date"] = FIRST
+        self.assertEqual(audit_full(FIRST, END, P, True, rows, q)["costs"]["base"]["lineage"]["status"], "unknown")
+
+    def test_summary_bounds_and_matched_economics(self):
+        _, q = fixture([("2023-09-27", "2023-09-28", "BUY", "OLD"), (FIRST, "2023-10-03", "SELL", "OLD")], False)
+        off = {cost: {"buy_fills": 0, "closed_trades": 1, "total_return": q[cost]["metrics"]["total_return"],
+                      "max_window_drawdown": 0.01} for cost in COSTS}
+        on = {cost: {"buy_fills": 2, "closed_trades": 3, "total_return": -0.1, "max_window_drawdown": 0.2} for cost in COSTS}
+        matched = {"factual_entries_enabled": False, "entries_on": on, "entries_off": off}
+        result = audit_summary(FIRST, END, q, matched)["costs"]["base"]
+        self.assertEqual(result["inherited_closed_bounds"], [1, 1])
+        self.assertFalse(result["current_activation_executed_entry_evidence"])
+        self.assertEqual(result["matched_entry_economics"]["status"], "recorded_entry_contrast")
+        self.assertEqual(result["matched_entry_economics"]["policy_identity"], "unverified")
+        self.assertEqual(result["matched_entry_economics"]["permission_identity"], "unverified")
+        self.assertIn("not independently verified", result["matched_entry_economics"]["opening_equivalence"])
+        off["base"]["buy_fills"] = 1
+        self.assertEqual(audit_summary(FIRST, END, q, matched)["costs"]["base"]["matched_entry_economics"]["status"], "unknown")
+
+    def test_stale_signal_non_session_fill_and_skip(self):
+        cases = [
+            ([("2023-09-28", FIRST, "BUY", "STALE")], []),
+            ([("2023-09-29", "2023-10-01", "BUY", "SUNDAY")], []),
+            ([], [{"date": "2023-10-01", "reason": "position_limit"}]),
+        ]
+        for events, skips in cases:
+            rows, q = fixture(events, skipped=skips)
+            out = audit_full(FIRST, END, P, True, rows, q)
+            self.assertTrue(all(v["lineage"]["status"] == "unknown" for v in out["costs"].values()))
+
+    def test_same_open_reentry(self):
+        rows, q = fixture([("2023-09-27", "2023-09-28", "BUY", "OLD"),
+                           ("2023-09-29", FIRST, "SELL", "OLD"),
+                           ("2023-09-29", FIRST, "BUY", "OLD")])
+        self.assertTrue(all(v["lineage"]["status"] == "unknown" for v in
+                           audit_full(FIRST, END, P, True, rows, q)["costs"].values()))
+
+    def test_precalendar_pending_signal_unverified(self):
+        rows, q = fixture([("2023-09-26", "2023-09-27", "BUY", "OLD"),
+                           (FIRST, "2023-10-03", "SELL", "OLD")])
+        for cost in COSTS:
+            q[cost]["diagnostics"]["buy_fills"] = 1
+        out = audit_full("2023-09-27", END, P, True, rows, q)
+        for v in out["costs"].values():
+            self.assertEqual(v["status"], "lineage_with_unverified_warmup")
+            self.assertFalse(v["current_activation_executed_entry_evidence"])
+            self.assertEqual(v["inherited_closed_bounds"], [0, 1])
+            self.assertEqual(v["lineage"]["closed_trades_by_entry_origin"], {"warmup_pending_entry_unverified": 1})
+
+    def test_unknown_exit_reason_and_nonfinite_opening(self):
+        rows, q = fixture([("2023-09-27", "2023-09-28", "BUY", "OLD"),
+                           (FIRST, "2023-10-03", "SELL", "OLD")])
+        del rows["base"]["metrics"]["closed_trades"][0]["exit_reason"]
+        out = audit_full(FIRST, END, P, True, rows, q)["costs"]["base"]
+        self.assertEqual(out["lineage"]["exit_reasons"][0]["observed_reason"], "unknown")
+        self.assertEqual(out["lineage"]["exit_reasons"][0]["reason_class"], "unknown")
+        rows["base"]["daily_equity"][2]["equity"] = 0
+        rows["stress"]["daily_equity"][2]["equity"] = float("nan")
+        self.assertTrue(all(v["lineage"]["status"] == "unknown" for v in
+                           audit_full(FIRST, END, P, True, rows, q)["costs"].values()))
+
+    def test_matched_wrong_permission_policy_and_implausible_alternative(self):
+        _, q = fixture([], False)
+        off = {cost: {"buy_fills": 0, "closed_trades": 0, "total_return": q[cost]["metrics"]["total_return"],
+                      "max_window_drawdown": 0.01} for cost in COSTS}
+        on = {cost: {"buy_fills": 2, "closed_trades": 2, "total_return": -0.1, "max_window_drawdown": 0.2} for cost in COSTS}
+        matched = {"factual_entries_enabled": False, "entries_on": on, "entries_off": off, "policy_hash": "a" * 64}
+        audit = lambda **kw: audit_summary(FIRST, END, q, matched, **kw)["costs"]["base"]["matched_entry_economics"]
+        self.assertEqual(audit(expected_permission=False, expected_policy_hash="a" * 64)["policy_identity"], "matches_supplied_policy_hash")
+        self.assertEqual(audit(expected_permission=True)["status"], "unknown")
+        self.assertEqual(audit(expected_policy_hash="b" * 64)["status"], "unknown")
+        on["base"]["max_window_drawdown"] = 2
+        self.assertEqual(audit(expected_permission=False)["status"], "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()
