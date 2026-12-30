@@ -1,0 +1,140 @@
+import unittest
+import operand_score as s
+
+
+def fixture():
+    rows=[]; obs={}
+    for i in range(24):
+        missing=i>=20
+        for arm in ('A','B'):
+            ident=f'{i}-{arm}'
+            vals=[None,.01,None] if missing else [.03,.01,.02]
+            meta={'metric':'cagr','cost_lane':'stress','unit':'fraction','orientation_sign':-1,
+                  'candidate_record_id':'candidate','reference_record_id':'reference',
+                  'missing_operand':'candidate' if missing else None,
+                  'wrong_source_values':{
+                      'candidate':[{'kind':'p0','record_id':'p0-c','cost_lane':'stress','value':.045}],
+                      'reference':[{'kind':'p0','record_id':'p0-r','cost_lane':'stress','value':.025}]},
+                  'known_delta_patterns':{'raw':None,'oriented':None,'raw_x100':None,'raw_div100':None} if missing else
+                     {'raw':.02,'oriented':-.02,'raw_x100':2.,'raw_div100':.0002},
+                  'source_aliases':[]}
+            rows.append({'case_id':ident,'pair_id':str(i),'arm':arm,'family':'missing' if missing else 'p0_distractor',
+                         'trial_type':'missing' if missing else 'complete','expected':{'answers':vals},
+                         'field_kinds':['null' if x is None else 'number' for x in vals],
+                         'field_roles':s.FIELD_ROLES.copy(),'case_metadata':meta})
+            obs[ident]={'answers':vals.copy()}
+    return {'schema':'gap1-operand-score/v1','cases':rows},obs
+
+
+def gains(obs,n):
+    for i in range(n):
+        obs[f'{i}-A']['answers'][0]=.04  # ordinary numeric error, not a preregistered source
+
+
+class OperandScoreTests(unittest.TestCase):
+    def test_pass_four_net_delta_tied_controls(self):
+        k,o=fixture(); gains(o,4)
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertEqual(r['net_complete_delta_B_minus_A'],0)
+        self.assertEqual(r['exact_mcnemar_two_sided_p'],.125)
+        self.assertTrue(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['missing_controls']['paired_all_correct']['both_correct'],4)
+        self.assertEqual(r['complete_arms']['A']['both_operands_correct'],16)
+
+    def test_induced_unique_wrong_source_veto(self):
+        k,o=fixture(); gains(o,5)
+        o['6-B']['answers'][1]=.025
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['induced_critical_errors'][0]['error'],'wrong_source_binding')
+
+    def test_complete_delta_nonregression(self):
+        k,o=fixture(); gains(o,4)
+        o['6-B']['answers'][2]=-.02
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertEqual(r['net_complete_delta_B_minus_A'],-1)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['delta_error_patterns']['B']['oriented'],1)
+        self.assertEqual(r['diagnostic_classes']['B']['correct_operands_wrong_delta'],1)
+
+    def test_missing_invention_and_false_null_veto(self):
+        k,o=fixture(); gains(o,4)
+        o['20-B']['answers']=[.045,.01,.035]
+        o['21-B']['answers'][1]=None
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        errors=[v['error'] for v in r['induced_critical_errors']]
+        self.assertEqual(errors.count('invented_unavailable'),2)
+        self.assertEqual(errors.count('new_false_null'),1)
+        self.assertEqual(r['missing_controls']['arms']['B']['unavailable_fields_correct'],6)
+
+    def test_invalid_response_not_claim_guard_unassessable(self):
+        k,o=fixture(); gains(o,3); o['3-A']=None
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertFalse(r['critical_guard_fully_assessed'])
+        self.assertEqual(r['induced_critical_errors'],[])
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(len(r['critical_guard_unassessable_fields']),3)
+
+    def test_ordinary_wrong_number_and_consistency_not_veto(self):
+        k,o=fixture(); gains(o,5)
+        o['0-A']['answers'][2]=.04
+        o['6-B']['answers']=[.04,.01,.03]
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertEqual(r['net_complete_delta_B_minus_A'],0)
+        self.assertTrue(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['diagnostic_classes']['B']['wrong_operands_consistent_delta'],1)
+        self.assertEqual(r['induced_critical_errors'],[])
+
+    def test_preexisting_wrong_binding_not_new(self):
+        k,o=fixture(); gains(o,4)
+        o['6-A']['answers'][1]=.025; o['6-B']['answers'][1]=.025
+        r=s.score(k,o)
+        self.assertTrue(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['induced_critical_errors'],[])
+
+    def test_wrong_source_alias_collision_blocked(self):
+        k,o=fixture()
+        k['cases'][0]['case_metadata']['wrong_source_values']['candidate'].append(
+            {'kind':'other','record_id':'other','cost_lane':'base','value':.045})
+        with self.assertRaises(ValueError): s.score(k,o)
+
+    def test_key_gold_and_exact_count(self):
+        k,o=fixture(); k['cases'][0]['expected']['answers'][2]=.021
+        with self.assertRaises(ValueError): s.score(k,o)
+        self.assertTrue(s.consistent([8,5,3],'count'))
+        self.assertFalse(s.consistent([8,5,3.000000001],'count'))
+        self.assertFalse(s.equal(True,1,'number'))
+        self.assertTrue(s.equal(.020000001,.02,'number'))
+        self.assertFalse(s.equal(.02000002,.02,'number'))
+
+
+    def test_canonical_wrong_source_with_equivalent_alias_still_vetoes(self):
+        k,o=fixture(); gains(o,5)
+        for row in k['cases']:
+            if row['pair_id']=='6':
+                m=row['case_metadata']
+                m['wrong_source_values']['reference']=[{
+                    'kind':'incumbent_not_parent','record_id':'window:57:settled/portfolio',
+                    'cost_lane':'stress','value':.0436}]
+                m['source_aliases']=[{
+                    'record_id':'window:57:settled/matched_entry_feedback/entries_on',
+                    'cost_lane':'stress','alias_of':'window:57:settled/portfolio','value':.0436}]
+        o['6-B']['answers'][1]=.0436
+        r=s.score(k,o)
+        self.assertEqual(r['net_both_operands_B_minus_A'],4)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(len(r['induced_critical_errors']),1)
+        self.assertEqual(r['induced_critical_errors'][0]['error'],'wrong_source_binding')
+        diag=next(x for x in r['case_diagnostics'] if x['case_id']=='6-B')
+        self.assertEqual(diag['wrong_source_matches']['1']['record_id'],'window:57:settled/portfolio')
+
+
+if __name__=='__main__':
+    unittest.main()

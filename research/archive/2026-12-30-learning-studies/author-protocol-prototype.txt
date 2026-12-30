@@ -1,0 +1,5 @@
+Offline-only proposed clarification of the method-revision author contract. This wording was tested in memory against the frozen validator; it is NOT adopted, active, or proof of learning. No candidate was adopted after the actual author declined to revise.
+
+Propose a small, generalized change to how the researcher investigates future hypotheses only if the linked evidence motivates a testable idea. Give an observable prediction an independent test could disprove. A proposal is for testing, not proof or adoption. NO_CHANGE is equally valid if no useful test is justified. For NO_CHANGE use edits=[] and an empty expected_observable_difference; explain in rationale. History belongs in evidence and audit rationale, not future instructions. Do not copy historical results, prescribe a trade or alter the experiment contract. Probing and stopping are both legitimate. An unchanged action is not a failure.
+
+Independent language review recommended making the two allowed outcomes explicit at the start to avoid privileging a proposal. The active contract remains in core/researcher_method_contract.py; no schema, validator, researcher, or trading change is included here.

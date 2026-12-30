@@ -1,0 +1,57 @@
+{
+  "members": {
+    "README.md": {
+      "kind": "reference documentation",
+      "sha256": "2f7d8eb9a8538647b7adbc94470471dea6ab88057482778c359a541df0737a8e"
+    },
+    "author-protocol-prototype.txt": {
+      "kind": "unadopted prototype",
+      "sha256": "0f4d36bb1477fc49cac4c68950ed5ada13ba8583efd8cda878dec2863af215fe"
+    },
+    "correction_mock.py.txt": {
+      "kind": "sanitized public-only mock fixture",
+      "sha256": "e86204807ab3b7efc655d3c11ce277c3ca54ef1f0776917dfe92c4b65b14febd"
+    },
+    "correction_replay.py.txt": {
+      "kind": "sanitized public-only mock fixture",
+      "sha256": "8e543f5d741461937e76947900f1fa4434196c45e87d8ee1b25fcf824a62b74f"
+    },
+    "correction_worlds.py.txt": {
+      "kind": "sanitized public-only mock fixture",
+      "sha256": "d12685f495f1e6f92938c9c3c2dbaacbde1f324da1a4d1f1d23987a88e434c72"
+    },
+    "gap1_score_v2.py.txt": {
+      "kind": "exact offline scorer or unit test snapshot",
+      "sha256": "15129954ae123a5c8c5e23aa8caa25877e6283e70665fd694305afac10de1e83"
+    },
+    "generate_gap1_helpers.py.txt": {
+      "kind": "source excerpt - private case generation omitted",
+      "sha256": "d5adf01ae62c806ade10c5b6afc8ae8f753b6202dfe47eb3bcb54be854e4a601"
+    },
+    "generate_terminal_helpers.py.txt": {
+      "kind": "source excerpt - private case generation omitted",
+      "sha256": "bdcbdc6d4de4a908f09791ebafc5e122cfcda6cbd435897e5b989e84aa9fb164"
+    },
+    "operand_score.py.txt": {
+      "kind": "exact offline scorer or unit test snapshot",
+      "sha256": "1e71352cc4ed17969bb12a407c3e4f2cea6168a3dab759a6da4b68ebd890dc09"
+    },
+    "readback_score.py.txt": {
+      "kind": "exact offline scorer or unit test snapshot",
+      "sha256": "c566bd798c6603463516c1a3f9e012aaf06ca7da6657e26b16d5c8a4c2f0ed41"
+    },
+    "test_gap1_score_v2.py.txt": {
+      "kind": "exact offline scorer or unit test snapshot",
+      "sha256": "1858078a37095d3b4504b5c89c3e25f6413996791473077f2ebb134bebda8be7"
+    },
+    "test_operand_score.py.txt": {
+      "kind": "exact offline scorer or unit test snapshot",
+      "sha256": "7279cfa280a95e155caf8711ecedb13afb064a73a644596b67663585ffd5ccd3"
+    },
+    "test_readback_score.py.txt": {
+      "kind": "exact offline scorer or unit test snapshot",
+      "sha256": "21629698b2452a438a11ed5aa0fc932c58caf59cf7086c47ecc64d9f6b155488"
+    }
+  },
+  "schema": "offline-learning-studies-source/v1"
+}

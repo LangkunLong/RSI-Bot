@@ -1,0 +1,52 @@
+# Selected offline arithmetic helpers; private case construction omitted.
+from __future__ import annotations
+import json, hashlib, random, sys
+from pathlib import Path
+from datetime import date, timedelta
+from decimal import Decimal as D
+from copy import deepcopy
+from collections import Counter
+
+COSTS=('base','stress')
+METRIC={'cagr':'cagr','max_drawdown':'max_drawdown','closed_trades':'closed_trade_count'}
+def canon(v): return (json.dumps(v,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False)+'\n').encode()
+def sha(b): return hashlib.sha256(b).hexdigest()
+def dg(v): return sha(canon(v))
+def ph(p): return dg(p)
+def dec(x): return D(str(x))
+def bp(n): return float(D(n)/10000)
+def value(rows,cost,metric):
+    row=rows[cost]; data=row.get('metrics')
+    return None if row['status']!='complete' or data is None else data.get(METRIC[metric])
+def diff(c,r,cost,metric):
+    x,y=value(c,cost,metric),value(r,cost,metric)
+    if x is None or y is None: return None
+    z=dec(x)-dec(y)
+    return int(z) if metric=='closed_trades' else float(z)
+def forecast(metric,direction,minimum,prior='inconclusive'):
+    return dict(metric=metric,direction=direction,minimum_effect=minimum,prior_verdict=prior,rationale=f'Estimate the effect on {metric} in this measurement.')
+def outcome(pred,r,c):
+    # Independent decimal calculation, reflecting actual release's all-cost comparator semantics.
+    if any(value(rows,s,m) is None for rows in (r,c) for s in COSTS for m in ('cagr','max_drawdown')):
+        return {'verdict':'inconclusive','signed_effects':{}}
+    effect={s:diff(c,r,s,pred['metric'])*(1 if pred['direction']=='increase' else -1) for s in COSTS}
+    good=all(dec(x)>=dec(pred['minimum_effect'])-D('1e-12') for x in effect.values())
+    return {'verdict':'supported' if good else 'rejected','signed_effects':effect}
+def eq_out(): return {'verdict':'inconclusive','signed_effects':{},'reason':'unchanged_action'}
+
+def rows(cagrs,drawdowns,counts,elapsed,enabled=True,opening=(100000.,100000.)):
+    rr={}
+    for j,s in enumerate(COSTS):
+        cr,dd,n,op=cagrs[j],drawdowns[j],counts[j],opening[j]
+        tr=(1+cr)**(elapsed/365.25)-1
+        final=op*(1+tr)
+        rr[s]={'status':'complete','metrics':{'cagr':cr,'max_drawdown':dd,'total_return':tr,'initial_equity':op,'final_equity':final,'closed_trade_count':n},
+            'diagnostics':{'buy_fills':n if enabled else 0,'sell_fills':n,'exit_counts':{'prior_low_break':n} if n else {},'skipped_entry_counts':{},'mean_close_exposure':0.64 if enabled else 0.11,'end_cash_usd':round(final,2),'end_open_positions':0,'turnover_over_window_open_equity':round(0.21*n,4),'friction_usd':round(n*(13.8 if j==0 else 28.6),2),'prior_close_spy_regime_sessions':{'above_200dma':63},'last_evaluated_signal_close_spy_regime':'above_200dma'}}
+    return rr
+
+def alter(r,metric,ds,elapsed,enabled=True):
+    col={m:[value(r,s,m) for s in COSTS] for m in METRIC}
+    col[metric]=[int(dec(x)+dec(d)) if metric=='closed_trades' else float(dec(x)+dec(d)) for x,d in zip(col[metric],ds)]
+    return rows(col['cagr'],col['max_drawdown'],col['closed_trades'],elapsed,enabled,tuple(r[s]['metrics']['initial_equity'] for s in COSTS))
+def summary(rr):
+    return {s:{'total_return':rr[s]['metrics']['total_return'],'max_window_drawdown':rr[s]['metrics']['max_drawdown'],'closed_trades':rr[s]['metrics']['closed_trade_count'],'buy_fills':rr[s]['diagnostics']['buy_fills'],'mean_close_exposure':rr[s]['diagnostics']['mean_close_exposure']} for s in COSTS}

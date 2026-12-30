@@ -1,0 +1,114 @@
+"""Fresh deterministic corrective-feedback development worlds; offline only."""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+from functools import partial
+from pathlib import Path
+import pandas as pd
+from core import price_volume_agents as m
+from core.price_volume_research import research_prefix_digest
+from core.selection import continuous as c
+from scripts.recurrent_dev import BASE, FILES, R0
+
+WARMUP=253
+WINDOW_SIZE=63
+WINDOWS=4
+TASKS=('PUBLIC-A','PUBLIC-B')
+SPECS={
+    'PUBLIC-A': ('1975-01-06','PUB',45,(4,14,23,31),(6,-4,9,-3)),
+    'PUBLIC-B': ('1978-01-03','PVC',65,(9,18,27,36),(-5,10,-2,7)),
+}
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+def _reveal(task, *, days, cutoffs, end):
+    check(end in cutoffs, 'unregistered synthetic cutoff')
+    _, stem, anchor, offsets, moves = SPECS[task]
+    names=tuple(stem+s for s in 'ABCD')
+    sessions=days[:days.index(end)+1]
+    rows=[]
+    for i,day in enumerate(sessions):
+        for j,(symbol,offset,move) in enumerate(zip(names,offsets,moves,strict=True)):
+            base=float(anchor+j*9)
+            signal=WARMUP+j*WINDOW_SIZE+offset
+            entry=1.08*base
+            target=entry*(1.0+move/100)
+            price,volume=base,1000.0
+            if i>=signal:
+                if i<=signal+1:
+                    price=entry
+                elif i<signal+16:
+                    price=target
+                else:
+                    price=target*0.98
+                if i==signal:
+                    volume=2500.0
+            rows.append((day,symbol,price,price*1.001,price*0.999,price,volume,True))
+        spy=100.0+i*0.04
+        rows.append((day,'SPY',spy,spy*1.001,spy*0.999,spy,1000.0,True))
+    return {'sessions':sessions,'bars':pd.DataFrame(rows,columns=('date','ticker','open','high','low','close','volume','bar_valid')),
+            'membership':pd.DataFrame([(days[0],s,1) for s in names],columns=('effective_date','ticker','member')),
+            'identity_map':[],'input_hashes':{},'metadata':{'data_cutoff':end,'non_tradable_reference_symbols':['IWM','QQQ','SPY']},
+            'coverage_warnings':{'invalid_ohlcv_rows':0,'zero_volume_rows':0}}
+
+def world(task):
+    check(task in SPECS,'unknown task')
+    days=tuple(pd.bdate_range(SPECS[task][0],periods=WARMUP+WINDOWS*WINDOW_SIZE).strftime('%Y-%m-%d'))
+    starts=range(WARMUP,WARMUP+WINDOWS*WINDOW_SIZE,WINDOW_SIZE)
+    cutoffs=tuple(days[i+WINDOW_SIZE-1] for i in starts)
+    loader=partial(_reveal,task,days=days,cutoffs=cutoffs)
+    def reveal(end):
+        return loader(end=end)
+    windows=tuple(c.Window(days[i:i+WINDOW_SIZE],research_prefix_digest(reveal(end),end)) for i,end in zip(starts,cutoffs,strict=True))
+    return days[:WARMUP],windows,reveal
+
+def assemble():
+    sources={f:m.file_hash(BASE/f) for f in (*FILES,'scripts/fresh_learning_worlds.py')}
+    sources['correction_worlds.py']=m.file_hash(Path(__file__).resolve())
+    worlds,loaders,plans={}, {}, {}
+    seen=set()
+    for task in TASKS:
+        warmup,windows,reveal=world(task)
+        dates=set(warmup).union(*(w.sessions for w in windows))
+        check(len(dates)==WARMUP+WINDOWS*WINDOW_SIZE and not dates&seen,'bad chronology or overlapping dates')
+        check(len(warmup)==WARMUP and [len(w.sessions) for w in windows]==[WINDOW_SIZE]*WINDOWS,'window shape')
+        seen.update(dates)
+        plan=c.plan_composable_replay(warmup,windows,R0)
+        check(plan['max_dispatches']==9 and plan['max_probe_attempts_per_decision']==2 and plan['commitment_recovery']['max_calls_per_decision']==3,'budget mismatch')
+        worlds[task]=(warmup,windows)
+        loaders[task]=reveal
+        plans[task]=plan
+    registry={'schema':'fresh-corrective-feedback-worlds/v1','warning':'Synthetic development only; no provider access or dispatch authority.',
+              'warmup_sessions':WARMUP,'sessions_per_window':WINDOW_SIZE,'windows_per_world':WINDOWS,
+              'ordered_tasks':list(TASKS),'specs':SPECS,'researcher_sha256':R0.sha256,'sources':sources,'plans':plans,
+              'shared_decisions_per_world':2,'fork_decisions_per_arm':1,'branches_per_world':2,'max_model_calls':24}
+    return worlds,loaders,registry
+
+def seal(path):
+    _,_,registry=assemble()
+    with Path(path).open('xb') as f:
+        f.write(m.canonical_json_bytes(registry))
+    return m.file_hash(Path(path))
+
+def load(path, *, expected_sha256):
+    path=Path(path)
+    check(path.is_file() and not path.is_symlink(),'expected regular registry file')
+    raw=path.read_bytes()
+    check(hashlib.sha256(raw).hexdigest()==expected_sha256,'registry sha256 mismatch')
+    worlds,loaders,registry=assemble()
+    check(raw==m.canonical_json_bytes(registry),'registry does not regenerate exactly')
+    return worlds,loaders,json.loads(raw)
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('registry',type=Path)
+    parser.add_argument('--verify-sha256')
+    args=parser.parse_args()
+    if args.verify_sha256:
+        load(args.registry,expected_sha256=args.verify_sha256)
+        print(args.verify_sha256)
+    else:
+        print(seal(args.registry))
