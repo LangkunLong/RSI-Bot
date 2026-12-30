@@ -1,8 +1,8 @@
 {
   "context_sha256": "cf57f9190aeae4f8d1dc822e7aa53b0af686e6b058f3b74f37f56303c0b7bd0e",
   "first_call_cost_usd": "0.0025345",
-  "observations": 3,
-  "recorded_at": "2026-12-29T21:32:37.929828+00:00",
+  "observations": 4,
+  "recorded_at": "2026-12-30T21:30:17.719152+00:00",
   "registered_at": "2026-12-24T03:56:17.408061+00:00",
   "state": "awaiting_observations",
   "window_end": "2027-01-25",
