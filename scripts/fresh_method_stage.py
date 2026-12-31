@@ -3,7 +3,7 @@
 from decimal import Decimal
 import re
 
-from core.method_revision_native import MODE, run_author, scope_target, scoped_candidate
+from core.method_revision_native import MODE, AUTHOR_REQUEST_BYTES, run_author, scope_target, scoped_candidate
 from core.recurrent_stage import CAPS, Ledger, _admitted
 from core.researcher_method_contract import J
 from scripts.recurrent_dev import BASE, H, R0, c, compare, m, require, root, save
@@ -24,7 +24,7 @@ def check_scope(scope):
 
 def fixture_scope():
     return dict(prompt_message_id="fixture-prompt", owner_message_id="fixture-owner",
-        decision="Fixture only", purpose=MODE, limits=LIMIT, runtime=RUNTIME)
+        decision="Fixture only", purpose=MODE, limits=LIMIT, runtime=RUNTIME, author_request_bytes=AUTHOR_REQUEST_BYTES)
 
 
 class ReviewPending(Exception):
@@ -39,10 +39,10 @@ class FreshSteps(Steps):
         require(callable(handler) and scope == fixture_scope())
         self.worlds, self.reveal, self.folder, self.handler, self.reviews = worlds, reveal, folder, handler, reviews
         self.scope = scope
-        spec = root(worlds, folder, fixture=True)
+        spec = root(worlds, folder, fixture=True, evidence_provenance=True)
         spec.update(schema=MODE, registry=registry, platform=RUNTIME, caps_by_stage=CAPS,
                     authority="synthetic-fixture-grant-only/v1", owner_scope_sha256=H(scope),
-                    mode="fixture", unsigned=True)
+                    mode="fixture", unsigned=True, author_request_bytes=scope["author_request_bytes"])
         spec["files"].update({p: m.file_hash(BASE / p) for p in FILES})
         self.spec, self.pin = spec, H(spec)
         self.done, self.prev, self.count = closure(folder, self.pin)

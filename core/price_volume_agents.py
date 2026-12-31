@@ -907,7 +907,23 @@ def _dispatch_once(
     settled, reserved, intent = _call_events(journal, call_id)
     request_bytes = canonical_json_bytes(request)
     dispatch_payload = canonical_json_bytes({"agent": agent, "request": request})
-    if "matched_evidence_bytes" in request or "matched_evidence_bytes" in runtime:
+    if "author_request_bytes" in request or "author_plan" in runtime:
+        from core.method_revision_native import AUTHOR_REQUEST_BYTES, MODE as AUTHOR_MODE
+
+        plan = runtime.get("author_plan")
+        if (not isinstance(plan, dict) or request.get("phase") != "self_revision"
+                or request.get("mode") != AUTHOR_MODE or plan.get("purpose") != AUTHOR_MODE
+                or plan.get("role") != "revision" or comparison_limit != 1 or before_dispatch is None
+                or request.get("author_request_bytes") != AUTHOR_REQUEST_BYTES
+                or plan.get("author_request_bytes") != AUTHOR_REQUEST_BYTES
+                or plan.get("request") != hashlib.sha256(request_bytes).hexdigest()
+                or plan.get("call") != call_id or plan.get("researcher_sha256") != agent_hash(agent)
+                or plan.get("approval") != runtime.get("approval")
+                or plan.get("plan_sha256") != content_hash({k:v for k,v in plan.items() if k != "plan_sha256"})
+                or any(k in request or k in runtime for k in ("strategy_space", "matched_evidence_bytes"))
+                or "correction" in request or len(dispatch_payload) > AUTHOR_REQUEST_BYTES):
+            raise CampaignBlocked("author request does not match locked author-only envelope")
+    elif "matched_evidence_bytes" in request or "matched_evidence_bytes" in runtime:
         from core.selection import composable_continuous as cmp
 
         if (runtime.get("matched_evidence_bytes") != cmp.MATCHED_BASE_BYTES

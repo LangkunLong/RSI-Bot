@@ -29,6 +29,7 @@ import pandas as pd
 
 from core import price_volume_agents as m1
 from core.selection import composable_continuous as cmp
+from core.selection import evidence_provenance as ep
 from core.price_volume_episodes import ResearcherArtifact
 from core.price_volume_model import budget_reservation
 from core.price_volume_research import (
@@ -837,10 +838,47 @@ def _native_optional_action(raw: object) -> dict[str, Any] | None:
     return {**{key: val for key, val in raw.items() if key != "decision"}, **branch}
 
 
+def enable_evidence_provenance(plan):
+    """Bind a research-only projection to a new native composable plan."""
+    if plan.get("mode") != NATIVE_COMPOSABLE_MODE or "evidence_provenance" in plan:
+        raise m1.CampaignBlocked("evidence provenance requires a new native composable plan")
+    selected = {key: value for key, value in plan.items() if key != "plan_sha256"}
+    selected["evidence_provenance"] = ep.SCHEMA
+    selected["source_hashes"] = {**plan["source_hashes"],
+        "selection/evidence_provenance.py": m1.file_hash(Path(ep.__file__))}
+    return {**selected, "plan_sha256": m1.content_hash(selected)}
+
+
+def _project_provenance(tape, plan, agent, request, call_id):
+    if "evidence_provenance" not in plan:
+        return request
+    # At replay only consumed events qualify. At the verified tail, the journal
+    # contains the newly appended causal events that were absent at init.
+    prefix = tape.events[:tape.index] if tape.next_kind() is not None else tape.journal.read()
+    try:
+        projected = ep.project(request, agent, prefix, plan["plan_sha256"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise m1.CampaignBlocked("invalid causal evidence provenance") from exc
+    candidates = [projected]
+    if request["phase"] == m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE:
+        candidates.append(_correction_request(projected, call_id, "x" * _CORRECTION_REASON_CHARS))
+    if not all(cmp.request_fits(agent, candidate) for candidate in candidates):
+        raise m1.CampaignBlocked("typed evidence exceeds locked request or correction allowance")
+    return projected
+
+
 def _run_locked(
     output, plan, warmup, windows, researcher, approved_plan_sha256, reveal, worker, scratch,
     approval=None, before_dispatch=None,
 ):
+    if "evidence_provenance" in plan and (
+        plan["evidence_provenance"] != ep.SCHEMA
+        or plan.get("mode") != NATIVE_COMPOSABLE_MODE
+        or plan.get("source_hashes", {}).get("selection/evidence_provenance.py") != m1.file_hash(Path(ep.__file__))
+        or plan.get("source_hashes", {}).get("selection/continuous.py") != m1.file_hash(Path(__file__))
+        or m1.content_hash({key: value for key, value in plan.items() if key != "plan_sha256"}) != plan["plan_sha256"]
+    ):
+        raise m1.CampaignBlocked("evidence provenance does not match the locked research plan")
     if plan.get("mode") in (_OPTIONAL_FIXTURE_MODE, _COMPOSABLE_FIXTURE_MODE) and (approval is not None or before_dispatch is not None):
         raise m1.CampaignBlocked("optional probes are an offline fixture only")
     if plan.get("mode") in (_COMPOSABLE_FIXTURE_MODE, NATIVE_COMPOSABLE_MODE) and (
@@ -1056,6 +1094,7 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             )
             used = slot
             call_id = f"window:{index}:decision:{slot}" if optional else evidence_id
+            request = _project_provenance(tape, plan, agent, request, call_id)
             result = tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch)
             raw = _output(result)
             if recovery and (not isinstance(raw, dict) or raw.get("context_sha256") != request["context_sha256"]):
@@ -1124,6 +1163,7 @@ def _run(tape, plan, windows, sessions, agent, reveal, worker, scratch):
             )
             used = _MAX_PROBE_ATTEMPTS + 1
             call_id = f"window:{index}:choice"
+            request = _project_provenance(tape, plan, agent, request, call_id)
             result = tape.dispatch(call_id, request, agent, worker, plan["max_dispatches"], scratch)
             raw = _output(result)
         activation = windows[index + 1].sessions[0]
