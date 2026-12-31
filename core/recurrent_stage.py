@@ -177,6 +177,11 @@ class Boundary:
                 and body['reasoning']=={'effort':'medium','exclude':True}
                 and body['provider']['max_price']==dict(prompt=.35,completion=9,request=0))
         if self.plan.get("purpose") == "method-memory-native/v1":
+            from core.method_revision_native import AUTHOR_REQUEST_BYTES
+            cap = self.plan.get("author_request_bytes")
+            require(cap == row["request"].get("author_request_bytes")
+                    and cap in (None, AUTHOR_REQUEST_BYTES)
+                    and len(body["messages"][1]["content"].encode()) <= (cap or m.MAX_REQUEST_BYTES))
             require(self.author and row['call_id'] == self.plan['call']
                     and H(row['request']) == self.plan['request']
                     and H(body['response_format']['json_schema']['schema']) == self.plan['schema']
@@ -186,6 +191,11 @@ class Boundary:
         self.bound()
         require(self.author and q['phase']=='self_revision' and self.token is runtime['native_transport']
                 and H(q)==self.request and H(a)==self.agent and not self.token.consumed)
+        if "author_request_bytes" in q or "author_plan" in runtime:
+            from core.method_revision_native import AUTHOR_REQUEST_BYTES, MODE
+            require(self.plan.get("purpose") == q.get("mode") == MODE
+                    and self.plan.get("author_request_bytes") == q.get("author_request_bytes") == AUTHOR_REQUEST_BYTES
+                    and runtime.get("author_plan") == self.plan)
     def worker(self,a,q,*,runtime,worker_dir):
         self.bound()
         require(H(a)==self.agent and H(q)==self.request)

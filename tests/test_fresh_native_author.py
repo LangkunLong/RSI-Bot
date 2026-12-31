@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from core.method_revision_native import MODE, scope_target, scoped_candidate
+from core.method_revision_native import MODE, AUTHOR_REQUEST_BYTES, scope_target, scoped_candidate
 from core.recurrent_stage import CAPS, H, m, t
 from scripts import continuous_research_replay as n
 from scripts.fresh_method_stage import FreshSteps, RUNTIME, fixture_scope
@@ -38,6 +38,44 @@ def runner(tmp_path, behavior):
                 return httpx.Response(400, content=b"PRIVATE_BODY_NEVER_PERSIST",
                     headers={"X-Should-Retry": "false", "X-Private": "PRIVATE_HEADER_NEVER_PERSIST"})
             packet = q["evidence_packet"]
+            assert q["author_request_bytes"] == AUTHOR_REQUEST_BYTES
+            assert packet["immutable_protocol"]["author_request_bytes"] == AUTHOR_REQUEST_BYTES
+            assert len(m.canonical_json_bytes({"agent":a,"request":q})) <= AUTHOR_REQUEST_BYTES
+            # Reconcile author-visible model assertions to the exact prior
+            # own-stage wire and settled receipt, never from a later task.
+            journal = m.CampaignJournal(path / f'D{q["generation"]}-active')
+            dispatched = {e["payload"]["call_id"]:e["payload"] for e in journal.read("dispatch_intent")}
+            returned = {e["payload"]["call_id"]:e["payload"]["result"] for e in journal.read("worker_settled")}
+            audit = packet["actual_call_audit"]
+            assert len(audit["calls"]) == len(dispatched)
+            for vector in audit["calls"]:
+                call = dict(zip(audit["call_fields"], vector, strict=True))
+                cid = call["call_id"]
+                original = dispatched[cid]["request"]
+                assert call["request_sha256"] == H(original)
+                assert call["worker_receipt_sha256"] == H(returned[cid])
+                assert call["rationale"] == returned[cid]["response"]["prediction"]["rationale"]
+                assert call["visible_evidence_ids"] == original["evidence_ids"]
+                assert call["allowed_parent_policy_hashes"] == original["allowed_parent_policy_hashes"]
+                assert call["historical_reasoning_only_ids"] == [r["evidence_id"]
+                    for r in original["evidence_provenance"]["historical_receipts"]]
+            seen = {e["payload"]["evidence_id"]:e["payload"] for k in
+                    ("continuous_settled","continuous_probe","continuous_committed") for e in journal.read(k)}
+            table = audit["measurement_table"]
+            def decode(refs):
+                result = {}
+                for lane, index in refs.items():
+                    status, metrics, diagnostics = table["rows"][index]
+                    result[lane] = ({"status":"incomplete","metrics":None} if status == "incomplete" else
+                        {"status":status,"metrics":dict(zip(table["metric_fields"],metrics,strict=True)),
+                         "diagnostics":dict(zip(table["diagnostic_fields"],diagnostics,strict=True))})
+                return result
+            for key, entry in audit["visible_receipts"].items():
+                assert entry[1] == H(seen[key])
+                if entry[0] == "continuous_settled":
+                    assert decode(entry[4]) == seen[key]["portfolio"] and decode(entry[5]) == seen[key]["fixed_p0"]
+                elif entry[0] == "continuous_probe" and entry[4] is not None:
+                    assert decode(entry[4]) == seen[key]["metrics"]
             assert all(r["evidence_id"].startswith(f'D{q["generation"]}:') for r in packet["development_memory"])
             contract = packet["immutable_protocol"]["rules"]["forecast"]
             for row in packet["development_memory"]:
@@ -61,9 +99,10 @@ def runner(tmp_path, behavior):
                     evidence_ids=[packet["development_memory"][0]["evidence_id"]],
                     expected_observable_difference="Explicitly distinguish signed changes from raw returns.")
         else:
-            assert "evidence_packet" not in q
+            assert "evidence_packet" not in q and "author_request_bytes" not in q
+            assert "evidence_provenance" in q
             raw = old.scripted(old.ROOT.agent, q)["response"]
-            if behavior == "maximum-probes" and len(q["probes"]) < 2:
+            if behavior in ("maximum-probes", "oversized-author") and len(q["probes"]) < 2:
                 raw["decision"] = dict(action="PROBE", parent_policy_hash=q["incumbent_policy_hash"],
                     changes={"volume_multiplier": (1.25, 1.75)[len(q["probes"])],},
                     decision_impact="Test eligibility before either retaining or re-evaluating the incumbent.")
@@ -80,8 +119,12 @@ def runner(tmp_path, behavior):
                     probe = q["probes"][0]
                     assert probe["eligible"]
                     raw["decision"] = dict(action="ADOPT", policy_hash=probe["policy_hash"])
-        if behavior == "maximum-probes" and q["phase"] != "self_revision":
-            raw["prediction"]["rationale"] += " Ethical source comparison applicable only to this settled test." * 40
+        if behavior in ("maximum-probes", "oversized-author") and q["phase"] != "self_revision":
+            # Deliberately contradictory model claim; the author sees literal
+            # original wording next to the measured source, not a human verdict.
+            raw["prediction"]["rationale"] += " Current settled base CAGR is exactly 9999."
+            raw["prediction"]["rationale"] += " Ethical source comparison applicable only to this settled test." * (
+                16 if behavior == "maximum-probes" else 40)
         if q["phase"] == "continuous_commit":
             raw.update(raw.pop("decision"))
         return httpx.Response(200, json=dict(id=f"test-{len(requests)}", model=n.APPROVAL["model"], provider="KT",
@@ -221,6 +264,26 @@ def test_author_packet_contains_both_full_probe_slots_and_settlement_comparisons
     assert all(p[2][shape["probe_result"].index("status")] == "measured" for row in rows for p in row["probes"])
     assert all(set(row["assessment"][shape["assessment"].index("outcomes")]) ==
                {"candidate", "continue", "entry_toggle"} for row in rows)
+    audit = q["evidence_packet"]["actual_call_audit"]
+    for vector in audit["calls"]:
+        call = dict(zip(audit["call_fields"],vector,strict=True))
+        assert "Current settled base CAGR is exactly 9999." in call["rationale"]
+        assert len(call["rationale"]) > 160
+    table = audit["measurement_table"]
+    for entry in audit["visible_receipts"].values():
+        if entry[0] == "continuous_settled":
+            actual = table["rows"][entry[4]["base"]][1][table["metric_fields"].index("cagr")]
+            assert actual != 9999
+
+
+def test_oversized_author_packet_fails_before_a_new_author_dispatch(tmp_path):
+    folder, requests, nxt = runner(tmp_path, "oversized-author")
+    execute(nxt())
+    assert len(requests) == 6
+    with pytest.raises(m.CampaignBlocked):
+        nxt()
+    assert len(requests) == 6 and not (folder/"D1-revision").exists()
+
 
 
 def test_native_author_projection_binds_legal_ast_and_reset():
@@ -316,3 +379,56 @@ def test_successful_transport_remains_settled_without_new_diagnostic(tmp_path):
     with sqlite3.connect(folder / "global.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM calls WHERE charge IS NULL OR receipt IS NULL OR cost IS NULL").fetchone() == (0,)
     assert len(requests) == 3
+
+
+def test_author_audit_rejects_late_omitted_forged_or_wrong_source(tmp_path):
+    from core.method_revision_native import _audit_evidence
+    from core.researcher_method_contract import project, read_journal
+    folder, requests, nxt = runner(tmp_path, "maximum-probes")
+    execute(nxt())
+    before = len(requests)
+    state = nxt()
+    assert state.current["role"] == "revision"
+    plan = json.loads((folder/"D1-active.json").read_bytes())
+    report = json.loads((folder/"D1-active/report.json").read_bytes())
+    events = read_journal((folder/"D1-active/events.sqlite3").read_bytes())
+    rows = project("D1", events, plan, report, R0.contents, native=True)
+    assert _audit_evidence(events, rows, plan, R0)["calls"]
+    for variant in ("late", "omitted", "wrong-source", "false-rationale"):
+        e, r = deepcopy(events), deepcopy(rows)
+        if variant == "false-rationale":
+            worker = next(p for kind, p in e if kind == "worker_settled")
+            worker["result"]["response"]["prediction"]["rationale"] += " Forged."
+        else:
+            target = next(p for kind, p in e if kind == "dispatch_intent"
+                          and p["request"]["turn"] == 0
+                          and (p["request"]["probe_slot"] == 1 if variant == "late"
+                               else len(p["request"]["probes"]) == 2))
+            request = target["request"]
+            if variant == "late":
+                request["evidence_ids"].append("window:0:probe:1")
+            elif variant == "omitted":
+                request["evidence_ids"].remove("window:0:probe:2")
+            else:
+                request["probes"][0]["metrics"]["base"]["metrics"]["cagr"] += 1
+            request = m._context(request)
+            target["request"] = request
+            target["request_sha256"] = H(request)
+            call = next(c for row in r for c in row["research_calls"] if c["call_id"] == target["call_id"])
+            call["request_sha256"] = H(request)
+        with pytest.raises((m.CampaignBlocked, ValueError)):
+            _audit_evidence(e, r, plan, R0)
+    assert len(requests) == before and not (folder/"D1-revision").exists()
+
+
+def test_author_envelope_cannot_expand_non_author_or_unbound_request(tmp_path):
+    journal = m.CampaignJournal(tmp_path/"journal", create_identity={"fixture":True})
+    def forbidden(*args, **kwargs):
+        pytest.fail("unbound author envelope reached callback")
+    for phase, runtime in (("continuous_commit", {"author_plan":{}}), ("self_revision", {})):
+        request = m._context(dict(phase=phase, mode=MODE, author_request_bytes=AUTHOR_REQUEST_BYTES,
+                                  data="x" * (m.MAX_REQUEST_BYTES + 1)))
+        with pytest.raises(m.CampaignBlocked, match="author request"):
+            m._dispatch_once(journal, call_id="bad", agent=R0.agent, request=request,
+                             runtime=runtime, worker=forbidden, comparison_limit=1, before_dispatch=forbidden)
+    assert not journal.read("reserved") and not journal.read("dispatch_intent")

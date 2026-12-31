@@ -20,12 +20,12 @@ FILES=('scripts/stage_entry.py','scripts/recurrent_dev.py','scripts/continuous_r
 def save(path,obj):
     with path.open('xb') as f: f.write(m.canonical_json_bytes(obj))
 
-def root(worlds,output,fixture=False):
-    require(fixture)
+def root(worlds,output,fixture=False,*,evidence_provenance=False):
+    require(fixture and type(evidence_provenance) is bool)
     require(R0.sha256==n.RESEARCHER and output.is_absolute() and output==output.resolve())
     refs={k:c.plan_composable_replay(*worlds[k],R0) for k in TASKS}
     require(all(v['max_dispatches']==6 for v in refs.values()))
-    return dict(schema='recurrent-development/v1',unsigned=True,output=str(output),
+    spec = dict(schema='recurrent-development/v1',unsigned=True,output=str(output),
         registry='synthetic',order=TASKS,tasks=refs,original=R0.sha256,
         files={f:m.file_hash(BASE/f) for f in FILES},runtime='offline-mock-fixture',
         versions={p:version(p) for p in ('httpx','httpcore','certifi','h11','anyio')},
@@ -36,6 +36,11 @@ def root(worlds,output,fixture=False):
         provider='KT',effort='medium',fallback=False,retry=False,transport=t.NATIVE_TRANSPORT_POLICY,
         evidence_bytes=cmp.MATCHED_BASE_BYTES,grammar_bytes=cmp.EXTRA_GRAMMAR_BYTES,capital=100000,
         gate='Both changed twice. Same metric, direction and minimum. No new invalids, one strict support win and no loss. Q3 audit only.')
+    if evidence_provenance:
+        spec['evidence_provenance'] = c.ep.SCHEMA
+        source = 'core/selection/evidence_provenance.py'
+        spec['files'][source] = m.file_hash(BASE/source)
+    return spec
 
 def summarize(result,tape):
     actions={x['activation']:x for x in result['commitments']}
@@ -76,17 +81,19 @@ def compare(left,right):
     return 'accept' if len(wins)==2 and min(wins)>=0 and max(wins)>0 else 'retain'
 
 class Run:
-    def __init__(self,worlds,reveal,folder,handler=None):
+    def __init__(self,worlds,reveal,folder,handler=None,*,evidence_provenance=False):
         require(callable(handler))
         self.worlds,self.reveal,self.folder=worlds,reveal,folder
-        self.spec=root(worlds,folder,fixture=handler is not None)
+        self.spec=root(worlds,folder,fixture=handler is not None,evidence_provenance=evidence_provenance)
         self.pin=H(self.spec)
         self.l=Ledger(folder,self.pin,handler)
         save(folder/'root.json',self.spec)
         self.active=R0
         self.seals={}
     def check_root(self):
-        require(H(root(self.worlds,self.folder,self.l.handler is not None))==self.pin and m.file_hash(self.folder/'root.json')==self.pin)
+        selected = self.spec.get('evidence_provenance') == c.ep.SCHEMA
+        require(H(root(self.worlds,self.folder,self.l.handler is not None,evidence_provenance=selected))==self.pin
+                and m.file_hash(self.folder/'root.json')==self.pin)
     def child(self,task,role,a,extra):
         self.check_root()
         stage=task+'-'+role
@@ -110,6 +117,9 @@ class Run:
         ref.update(mode=c.NATIVE_COMPOSABLE_MODE,matched_evidence_bytes=cmp.MATCHED_BASE_BYTES,
             grammar_request_bytes=cmp.EXTRA_GRAMMAR_BYTES,max_provider_cost_usd=limit(False)['total_usd'],
             route=dict(model=limit(False)['model'],endpoint='kt/mxfp4',reasoning_effort='medium',allow_fallbacks=False))
+        if self.spec.get('evidence_provenance') == c.ep.SCHEMA:
+            ref = c.enable_evidence_provenance(ref)
+            ref.pop('plan_sha256')
         path,p=self.child(task,role,a,ref)
         def forbidden(*args,**kwargs):raise m.CampaignBlocked('incomplete journal')
         def execute(replay):
