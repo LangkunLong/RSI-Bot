@@ -9,7 +9,7 @@ from scripts.recurrent_dev import Run, R0, TASKS, H, m, limit
 from tests.test_recurrent_stage import world
 
 
-def _run(folder, *, enabled, abstain):
+def _run(folder, *, enabled, abstain, failure=None):
     posts = []
     worlds = {k: world(i) for i, k in enumerate(TASKS)}
 
@@ -30,12 +30,21 @@ def _run(folder, *, enabled, abstain):
         assert body["max_tokens"] == 2048 and body["provider"]["allow_fallbacks"] is False
         slot = q["probe_slot"]
         feedback = q["sequential_feedback"]
-        ids = list(q["evidence_ids"]) if slot not in (1, 2) else q["evidence_ids"][:1]
+        # Deliberately omit probe 1 in every accepted rationale citation list;
+        # ABSTAIN also omits the actual current settlement if latest measured feedback exists.
+        ids = q["evidence_ids"][:1]
+        if slot not in (1, 2) and abstain and feedback:
+            ids = []
         if feedback and feedback["evidence_id"] not in ids:
             ids.append(feedback["evidence_id"])
         if slot in (1, 2):
+            exit_sessions = 5 if slot == 1 else 20
+            if failure == "duplicate" and slot == 2:
+                exit_sessions = 5
+            if failure == "invalid" and slot == 2:
+                exit_sessions = 999
             d = dict(action="PROBE", parent_policy_hash=q["incumbent_policy_hash"],
-                     changes={"exit_sessions": 5 if slot == 1 else 20},
+                     changes={"exit_sessions": exit_sessions},
                      decision_impact="Mock probe.")
             minimum = .001
         else:
@@ -43,7 +52,8 @@ def _run(folder, *, enabled, abstain):
             d = dict(action=action, policy_hash=None if abstain else q["incumbent_policy_hash"])
             minimum = .001 if abstain and q["incumbent_entries_enabled"] else 0
         raw = dict(context_sha256=q["context_sha256"], evidence_ids=ids,
-                   prediction=dict(rationale="Mock receipt assertion.", metric="cagr",
+                   prediction=dict(rationale="Consider both previously visible probes." if slot not in (1, 2) else
+                                   "Mock receipt assertion.", metric="cagr",
                                    direction="increase", minimum_effect=minimum,
                                    prior_verdict=None if feedback is None else feedback["hypothesis_outcome"]["verdict"]),
                    decision=d)
@@ -73,12 +83,13 @@ def _run(folder, *, enabled, abstain):
     return intents, payloads("continuous_settled"), payloads("continuous_probe"), payloads("continuous_committed")
 
 
-@pytest.mark.parametrize("abstain", [False, True])
-def test_repaired_native_replay_keeps_actions_and_restores_citations(tmp_path, monkeypatch, abstain):
+@pytest.mark.parametrize(("abstain", "failure"), [(False, None), (True, None),
+                                                       (False, "duplicate"), (False, "invalid")])
+def test_repaired_native_replay_keeps_actions_and_restores_citations(tmp_path, monkeypatch, abstain, failure):
     monkeypatch.setattr("core.price_volume_model._openrouter_key",
                         lambda: pytest.fail("fixture must not request a credential"))
-    off = _run(tmp_path/"off", enabled=False, abstain=abstain)
-    on = _run(tmp_path/"on", enabled=True, abstain=abstain)
+    off = _run(tmp_path/"off", enabled=False, abstain=abstain, failure=failure)
+    on = _run(tmp_path/"on", enabled=True, abstain=abstain, failure=failure)
     assert off[1:3] == on[1:3]
     assert len(off[3]) == len(on[3]) == 2
     for left, right in zip(off[3], on[3], strict=True):
@@ -91,7 +102,32 @@ def test_repaired_native_replay_keeps_actions_and_restores_citations(tmp_path, m
         supplemental = q["evidence_provenance"]
         got = {x["evidence_id"] for x in supplemental["historical_receipts"]}
         expected = {eid for past in r["prior_decisions"] for eid in past["decision_evidence_ids"]}
+        for past in r["prior_decisions"]:
+            w = int(past["evidence_id"].split(":")[1])
+            # This mock has one accepted terminal per prior boundary and no corrections.
+            old = next(i["request"] for i in reversed(off[0]) if i["request"]["turn"] == w)
+            visible = [old["settled_account"]["evidence_id"], *(p["evidence_id"] for p in old["probes"])]
+            expected.update(visible)
+            assertion = next(x for x in supplemental["prior_assertions"] if x["prior_decision_evidence_id"] == past["evidence_id"])
+            assert assertion["decision_evidence_ids"] == past["decision_evidence_ids"]
+            assert assertion["original_visible_receipt_ids"] == visible
         assert got == expected
+        assert "not required or numerically inferable, including zero" in supplemental["metric_contract_precedence"]
+        assert "Fixed P0 is a separate comparison" in supplemental["metric_contract_precedence"]
+        assert supplemental["metric_availability"]["achieved_M1"]["status"] == "unavailable"
+        assert q["settled_account"]["fixed_p0"] == r["settled_account"]["fixed_p0"]
+        assert left["agent"] == R0.agent
+        if r["turn"]:
+            history = {x["evidence_id"]: x for x in supplemental["historical_receipts"]}
+            originals = [e for p in r["prior_decisions"] for e in p["decision_evidence_ids"]]
+            assert any(x not in originals for x in history)
+            assert "window:0:probe:1" in history and "window:0:probe:2" in history
+            if failure:
+                failed = history["window:0:probe:2"]
+                assert failed["availability"] == "not_measured" and failed["status"] == failure
+                assert "candidate_measured_rows" not in failed
+                if failure == "duplicate":
+                    assert failed["policy_hash"] == off[2][1]["policy_hash"]
         assert not r["turn"] or got
         assert m._context({k: v for k, v in q.items() if k != "evidence_provenance"}) == r
         assert cmp.request_fits(right["agent"], q)
@@ -250,7 +286,16 @@ def test_eight_window_provenance_native_controller(tmp_path, monkeypatch, price_
     for a, b in zip(off_calls, on_calls, strict=True):
         sup = b["evidence_provenance"]
         expected = {eid for prior in a["prior_decisions"] for eid in prior["decision_evidence_ids"]}
+        for prior in a["prior_decisions"]:
+            w = int(prior["evidence_id"].split(":")[1])
+            old = next(q for q in reversed(off_calls) if q["turn"] == w)
+            visible = [old["settled_account"]["evidence_id"], *(p["evidence_id"] for p in old["probes"])]
+            expected.update(visible)
+            assertion = next(x for x in sup["prior_assertions"] if x["prior_decision_evidence_id"] == prior["evidence_id"])
+            assert assertion["decision_evidence_ids"] == prior["decision_evidence_ids"]
+            assert assertion["original_visible_receipt_ids"] == visible
         assert expected == {rec["evidence_id"] for rec in sup["historical_receipts"]}
+        assert cmp.request_fits(R0.agent, c._correction_request(b, "window:8:decision:1", "x"*128))
         assert m._context({k: v for k, v in b.items() if k != "evidence_provenance"}) == a
         assert cmp.request_fits(R0.agent, b)
 
@@ -337,6 +382,9 @@ def _validate_historical_measurements(q, journal):
             for k, v in rec["record"].items():
                 if k not in ("portfolio", "fixed_p0"):
                     assert actual[k] == v
+        elif rec["kind"] == "probe" and rec["availability"] == "not_measured":
+            assert rec["status"] == actual["status"] and rec["reason"] == actual["reason"]
+            assert rec.get("policy_hash") == actual.get("policy_hash")
         elif rec["kind"] == "probe" and rec["availability"] == "recorded_same_run":
             assert _read_measurement_rows(q, rec["candidate_measured_rows"]) == actual["metrics"]
             field = rec["parent_operand_field"]
