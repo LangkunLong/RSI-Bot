@@ -161,10 +161,19 @@ def project(request, agent, prefix, expected_plan_sha):
         ss,settled,sk,_=historical(sid,ds)
         check(sk=="continuous_settled" and commit["after_settlement_sha256"] == digest(settled) and
               old["settled_account"] == core_settlement(settled) and settled["end"] == commit["as_of"], "prior settlement identity mismatch")
+        # A retained rationale can discuss an observed probe without formally citing it.
+        # Preserve that bounded original request's visible settlement and all probes,
+        # including failed/duplicate tests, separately from the model's original citations.
+        original_probe_ids = [p["evidence_id"] for p in old["probes"]]
+        observed_probe_ids = [key for key,(seq,_,typ) in index.items()
+                              if typ == "continuous_probe" and identify(key)[0] == w and ss < seq < ds]
+        check(original_probe_ids == observed_probe_ids, "prior visible probes differ from causal request history")
+        visible_ids = [sid,*original_probe_ids]
         assertions.append({"prior_decision_evidence_id":cid,"rationale_source":"model_assertion_not_audited_measurement",
-                           "original_request_sha256":intent["request_sha256"],"decision_evidence_ids":choice["evidence_ids"]})
-        for key in choice["evidence_ids"]:
-            check(key in old["evidence_ids"],"cited ID absent from original allowed receipt list")
+                           "original_request_sha256":intent["request_sha256"],"decision_evidence_ids":choice["evidence_ids"],
+                           "original_visible_receipt_ids":visible_ids})
+        for key in dict.fromkeys([*choice["evidence_ids"],*visible_ids]):
+            check(key in old["evidence_ids"],"historical ID absent from original allowed receipt list")
             s,row,typ,j=historical(key,ds)
             item=base_item(key,s,row,j)
             if typ == "continuous_settled":
@@ -179,6 +188,8 @@ def project(request, agent, prefix, expected_plan_sha):
                 item["kind"]="probe"
                 if row["status"]!="measured":
                     item.update({"availability":"not_measured","status":row["status"],"reason":row["reason"]})
+                    if "policy_hash" in row:
+                        item["policy_hash"] = row["policy_hash"]
                 else:
                     ph=row["parent_policy_hash"];ch=row["policy_hash"]
                     check(ph in old["measured_policies"] and ch in old["measured_policies"] and
@@ -270,6 +281,9 @@ def project(request, agent, prefix, expected_plan_sha):
                   "sequential_feedback.hypothesis_outcome.signed_effects":"forecast_direction_adjusted_changed_action_minus_continued_incumbent_or_probe_minus_cited_parent",
                   "agent.research_notes":"historical_development_context_not_this_run_measurement",
                   "agent.instruction":"research_method_context_not_this_run_measurement"},
+                "metric_contract_precedence":"Current metric contract overrides incompatible legacy metric reporting demands. "
+                    "An unavailable metric is not required or numerically inferable, including zero. "
+                    "Fixed P0 is a separate comparison, available only as recorded.",
                 "metric_availability":{"achieved_M1":{"status":"unavailable","reason":"not_defined_in_current_hypothesis_contract"}},
                 "role":"historical_reasoning_only_not_additional_current_action_parents_or_citation_whitelist",
                 "measurement_table":{
