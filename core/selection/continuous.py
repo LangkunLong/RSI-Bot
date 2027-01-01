@@ -687,6 +687,8 @@ def _request(
                 " Use the required decision object for the action-specific fields "
                 "(action plus policy_hash for a commitment, or action, parent_policy_hash, changes and "
                 "decision_impact for a probe). Keep context_sha256, evidence_ids and prediction at the top level."
+                " Duplicates match the incumbent or a policy already measured in this settled window by policy hash."
+                " A measurement from an earlier window is not itself a duplicate here; the same parent and one-field rules apply."
             )
 
     if recover_commitments:
