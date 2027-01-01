@@ -1066,6 +1066,63 @@ def test_optional_native_cli_uses_locked_transport_and_replays_receipts(
     assert calls == ["GET", "POST"] * dispatches
 
 
+def test_native_duplicate_scope_is_current_settled_window(
+    custody_fixture, tmp_path, monkeypatch, capsysbinary,
+):
+    custody, _ = custody_fixture[3]("prepared")
+    output = tmp_path / "journal"
+    args = _optional_cli_args(custody, custody_fixture, tmp_path)
+    incumbent = m1.policy_hash(PolicySpec())
+    candidate = m1.policy_hash(PolicySpec(exit_sessions=5))
+    requested = []
+
+    def respond(packet):
+        turn, slot = packet["turn"], packet["probe_slot"]
+        requested.append((turn, slot))
+        assert packet["incumbent_policy_hash"] == incumbent
+        if turn >= 2 or slot is None:
+            return _optional_response(packet, "KEEP")
+        assert packet["phase"] == m1.CONTINUOUS_NATIVE_OPTIONAL_PHASE
+        assert "already measured in this settled window by policy hash" in packet["instruction"]
+        assert "A measurement from an earlier window is not itself a duplicate here" in packet["instruction"]
+        response = _optional_response(packet, "PROBE")
+        if slot == 1:
+            assert packet["probes"] == []
+            assert set(packet["measured_policies"]) == {incumbent}
+            assert candidate not in packet["allowed_parent_policy_hashes"]
+        else:
+            measured, = packet["probes"]
+            assert measured["status"] == "measured" and measured["policy_hash"] == candidate
+            assert candidate in packet["allowed_parent_policy_hashes"]
+            if turn == 1:
+                # Return to the incumbent with one legal edit from the measured candidate.
+                response["decision"].update(parent_policy_hash=candidate, changes={"exit_sessions": 10})
+            # In turn zero the same proposal repeats the current measured candidate.
+        return response
+
+    calls = _optional_transport(monkeypatch, output, respond)
+    plan = _cli(monkeypatch, capsysbinary, "plan", *args, "--optional-probes")
+    run = ("run", *args, "--scratch", custody_fixture[2], "--approved-plan-sha256",
+           plan["plan_sha256"], "--optional-probes")
+    result = _cli(monkeypatch, capsysbinary, *run)
+    journal = m1.CampaignJournal(output)
+    probes = [event["payload"] for event in journal.read("continuous_probe")]
+    # The second window measures the identical prior-window candidate anew.
+    assert [(p["status"], p["policy_hash"]) for p in probes] == [
+        ("measured", candidate), ("duplicate", candidate),
+        ("measured", candidate), ("duplicate", incumbent),
+    ]
+    assert all("metrics" not in p for p in probes if p["status"] == "duplicate")
+    assert requested[:6] == [(0, 1), (0, 2), (0, None), (1, 1), (1, 2), (1, None)]
+    assert [row["choice"]["action"] for row in result["commitments"]] == ["KEEP"] * 7
+    for scenario, account in result["account"].items():
+        assert account["fills"] == result["fixed_p0"][scenario]["fills"]
+        assert account["daily_equity"] == result["fixed_p0"][scenario]["daily_equity"]
+    assert len(journal.read("dispatch_intent")) == len(requested) == 11
+    assert _cli(monkeypatch, capsysbinary, *run) == result
+    assert calls == ["GET", "POST"] * 11
+
+
 @pytest.mark.parametrize("fault", [
     "future", "stale", "unmeasured", "malformed", "flat_keep", "unknown_action", "missing_action",
     "third_probe", "ambiguous",
