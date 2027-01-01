@@ -1,0 +1,13 @@
+# Selected native engine helpers; private case construction omitted.
+from core.selection import continuous as c
+def prefix(d,end):return {**d,'sessions':tuple(x for x in d['sessions'] if x<=end),'bars':d['bars'].loc[d['bars']['date']<=end].copy(),'metadata':{**d['metadata'],'data_cutoff':end}}
+def met(d,schedule,w,start):
+    r=c._evaluate(d,schedule,start,w.sessions[-1],True);return c._window_metrics(r,w),r
+
+def pred(q,metric='cagr',direction='increase',minimum=.001,rationale='Test the stated metric against the cited measured parent.'):
+    f=q.get('sequential_feedback');return dict(metric=metric,direction=direction,minimum_effect=minimum,prior_verdict=f['hypothesis_outcome']['verdict'] if f else None,rationale=rationale)
+def evid(q,extra=None):
+    ids=[q['settled_account']['evidence_id']];f=q.get('sequential_feedback')
+    if f and f['evidence_id'] not in ids:ids.append(f['evidence_id'])
+    if extra and extra not in ids:ids.append(extra)
+    return ids

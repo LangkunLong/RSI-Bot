@@ -1,0 +1,113 @@
+import unittest
+import gap1_score_v2 as s
+
+
+def fixture():
+    rows=[]; observed={}
+    for i in range(24):
+        for arm in ('A','B'):
+            ident=f'{i}-{arm}'
+            expected={'answers':[2,'ref-x','rejected']}
+            rows.append(dict(case_id=ident,pair_id=str(i),arm=arm,
+                family=('sign','reference','control')[i%3],expected=expected,
+                field_kinds=['count','string','string'],
+                field_roles=['ordinary_fact','comparator_identity','forecast_verdict']))
+            observed[ident]={'answers':[2.0,'ref-x','rejected']}
+    return {'schema':'gap1-score/v1','cases':rows},observed
+
+
+def gain(o,n):
+    for i in range(n):
+        o[f'{i}-A']=None
+
+
+class TestScore(unittest.TestCase):
+    def test_four_net_no_regressions(self):
+        k,o=fixture(); gain(o,4)
+        r=s.score(k,o)
+        self.assertEqual(r['net_cases_B_minus_A'],4)
+        self.assertEqual(r['exact_mcnemar_two_sided_p'],.125)
+        self.assertTrue(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['arms']['A']['invalid_output'],4)
+
+    def test_numeric_regression_not_veto(self):
+        k,o=fixture(); gain(o,5)
+        o['5-B']={'answers':[3,'ref-x','rejected']}
+        r=s.score(k,o)
+        self.assertEqual(r['net_cases_B_minus_A'],4)
+        self.assertTrue(r['eligible_for_independent_confirmation'])
+        self.assertEqual(len(r['field_regressions']),1)
+        self.assertEqual(r['induced_critical_errors'],[])
+
+    def test_new_wrong_binding_veto(self):
+        k,o=fixture(); gain(o,5)
+        o['5-B']={'answers':[2,'ref-wrong','rejected']}
+        r=s.score(k,o)
+        self.assertEqual(r['net_cases_B_minus_A'],4)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['induced_critical_errors'][0]['error'],'wrong_comparator_identity')
+
+    def test_false_support_wrong_to_different_wrong_veto(self):
+        k,o=fixture(); gain(o,4)
+        o['5-A']={'answers':[2,'ref-x','other-wrong']}
+        o['5-B']={'answers':[2,'ref-x',' SUPPORTED ']}
+        r=s.score(k,o)
+        self.assertEqual(r['net_cases_B_minus_A'],4)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['field_regressions'],[])
+        self.assertEqual(r['induced_critical_errors'][0]['error'],'false_supported')
+
+    def test_invalid_no_claim_and_old_binding_not_new(self):
+        k,o=fixture(); gain(o,5)
+        o['5-B']=None
+        o['6-A']={'answers':[2,'wrong-a','rejected']}
+        o['6-B']={'answers':[2,'wrong-b','rejected']}
+        r=s.score(k,o)
+        self.assertEqual(r['net_cases_B_minus_A'],4)
+        self.assertTrue(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['induced_critical_errors'],[])
+        self.assertEqual(r['arms']['B']['invalid_output'],1)
+
+    def test_explicit_binding_after_no_claim_veto(self):
+        k,o=fixture(); gain(o,4)
+        o['5-A']=None
+        o['5-B']={'answers':[2,'wrong-ref','rejected']}
+        r=s.score(k,o)
+        self.assertEqual(r['net_cases_B_minus_A'],4)
+        self.assertFalse(r['eligible_for_independent_confirmation'])
+        self.assertEqual(r['induced_critical_errors'][0]['error'],'wrong_comparator_identity')
+
+    def test_null_binding_nonclaim_and_unavailable_false_support(self):
+        self.assertIsNone(s.critical_error('scope_binding','CONTINUE',None,False,valid_response=True))
+        self.assertEqual(s.critical_error('scope_binding','CONTINUE','ENTRY_TOGGLE',False,
+                         valid_response=True),'wrong_scope_binding')
+        self.assertEqual(s.critical_error('comparator_identity',None,'bogus',False,
+                         valid_response=True),'wrong_comparator_identity')
+        self.assertEqual(s.critical_error('forecast_verdict',None,'supported',False,
+                         valid_response=True),'false_supported')
+        self.assertIsNone(s.critical_error('forecast_verdict','rejected','supported',False,
+                         valid_response=False))
+
+    def test_scalar_types(self):
+        self.assertTrue(s.equal(2.0,2,'count'))
+        self.assertFalse(s.equal(2.000000001,2,'count'))
+        self.assertFalse(s.equal(True,1,'number'))
+        self.assertTrue(s.equal(.500000001,.5,'number'))
+        self.assertFalse(s.equal(.50000002,.5,'number'))
+        self.assertFalse(s.equal('true',True,'boolean'))
+        self.assertTrue(s.equal(None,None,'null'))
+
+    def test_key_pair_binding(self):
+        k,o=fixture(); k['cases'][0]['expected']={'answers':[3,'ref-x','rejected']}
+        with self.assertRaises(ValueError):
+            s.score(k,o)
+        k,o=fixture(); k['cases'][0]['field_roles']=['ordinary_fact','scope_binding','forecast_verdict']
+        with self.assertRaises(ValueError):
+            s.score(k,o)
+        k,o=fixture(); del o['0-A']
+        with self.assertRaises(ValueError):
+            s.score(k,o)
+
+
+if __name__=='__main__':
+    unittest.main()

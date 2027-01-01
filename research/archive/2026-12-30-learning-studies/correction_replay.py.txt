@@ -1,0 +1,205 @@
+"""Private correction pilot: exact replay of immutable prefix, separate paid tail.
+
+No transport, credentials, admission or journal writes are provided by this module.
+Coordinator must supply independently scoped native tapes and paid gates.
+"""
+from contextlib import contextmanager
+import copy
+import hashlib
+import json
+import re
+import sqlite3
+from pathlib import Path
+
+from core.selection import continuous as c
+from core.selection import composable_continuous as cmp
+from core import price_volume_agents as m
+from core.price_volume_model import budget_reservation
+
+BOUNDARY = 2
+PREFIX_CAP = 6
+TAIL_CAP = 3
+WORLDS = 2
+GLOBAL_CAP = WORLDS * (PREFIX_CAP + 2 * TAIL_CAP)
+assert GLOBAL_CAP == 24
+FIELD = "prior_claim_review"
+MAX_SECTION_BYTES = 4096
+
+def require(test, message):
+    if not test:
+        raise m.CampaignBlocked(message)
+
+def canonical(x):
+    return m.canonical_json_bytes(x)
+
+def H(x):
+    return m.content_hash(x)
+
+def forbidden(*args, **kwargs):
+    raise m.CampaignBlocked("prefix replay attempted new dispatch or mutation")
+
+class PrefixReady(Exception):
+    """Intentional stop raised by request builder BEFORE any branch reservation."""
+    def __init__(self, request):
+        self.request = copy.deepcopy(request)
+        self.request_sha256 = H(request)
+
+@contextmanager
+def intercept_prefix():
+    # Only the coordinator's exclusive, single-threaded study process.
+    original = c._request
+    def wrapper(phase, turn, *args, **kwargs):
+        base = original(phase, turn, *args, **kwargs)
+        if turn == BOUNDARY:
+            require(base["probe_slot"] == 1 and FIELD not in base, "unexpected branch opening request")
+            raise PrefixReady(base)
+        require(0 <= turn < BOUNDARY and FIELD not in base, "prefix cannot reveal another decision")
+        return base
+    c._request = wrapper
+    try:
+        yield
+    finally:
+        c._request = original
+
+class PrefixSnapshot:
+    """Read-only detached, canonical-validated mirror; never a paid claim or ledger."""
+    def __init__(self, rows):
+        self._raw = canonical(rows)
+        events = json.loads(self._raw)
+        require([x["sequence"] for x in events] == list(range(1, len(events)+1)), "prefix sequence invalid")
+        require(events[0]["event_type"] == "campaign_started"
+                and events[0]["payload"]["schema_version"] == 1, "prefix identity missing")
+        require(events[-1]["event_type"] == "continuous_settled"
+                and events[-1]["payload"]["evidence_id"] == "window:2:settled", "prefix not stopped at branch boundary")
+        require(not any(x["event_type"] in ("worker_failed", "continuous_completed") for x in events),
+                "failed or already completed prefix")
+        kinds = ("reserved", "dispatch_intent", "worker_settled", "continuous_worker_receipt")
+        groups = {kind: [e["payload"] for e in events if e["event_type"] == kind] for kind in kinds}
+        ids = [x["call_id"] for x in groups["dispatch_intent"]]
+        require(1 <= len(ids) <= PREFIX_CAP and len(ids) == len(set(ids))
+                and all(re.fullmatch(r"window:[01]:(decision:[12]|choice|correction)", i) for i in ids),
+                "invalid prefix call count or identity")
+        require(all([r["call_id"] for r in groups[kind]] == ids for kind in kinds), "unsettled or inconsistent prefix")
+        require(any(x.startswith("window:0:") for x in ids)
+                and any(x.startswith("window:1:") for x in ids), "missing prefix boundary")
+        require(all(sum(x.startswith(f"window:{i}:") for x in ids) <= 3 for i in (0,1)), "boundary call cap")
+        for intent, settlement, receipt in zip(groups["dispatch_intent"], groups["worker_settled"],
+                                                groups["continuous_worker_receipt"], strict=True):
+            require(intent["request_sha256"] == H(intent["request"]) and
+                    intent["agent_hash"] == m.agent_hash(intent["agent"]) and
+                    settlement["result"]["status"] == "complete" and
+                    receipt["result_sha256"] == H(settlement["result"]), "prefix receipt mismatch")
+        self.sha256 = hashlib.sha256(self._raw).hexdigest()
+
+    def read(self, event_type=None):
+        return [x for x in json.loads(self._raw) if event_type is None or x["event_type"] == event_type]
+
+    def find(self, event_type, field, value):
+        return [e for e in self.read(event_type) if e["payload"].get(field) == value]
+
+    append = forbidden
+
+def balanced_sections(common, neutral, corrected):
+    """Called only on independently verified, admitted quote+receipt material."""
+    require(isinstance(common, dict) and all(isinstance(x,str) and x.strip() for x in (neutral, corrected))
+            and neutral != corrected, "invalid review annotation")
+    a = {"common": copy.deepcopy(common), "review_annotation": neutral, "padding": ""}
+    b = {"common": copy.deepcopy(common), "review_annotation": corrected, "padding": ""}
+    size = max(len(canonical(a)),len(canonical(b)))
+    for row in (a,b):
+        row["padding"] = " " * (size-len(canonical(row)))
+        require(len(canonical(row)) == size <= MAX_SECTION_BYTES, "matched review packet exceeds cap")
+    return a,b
+
+def strip_review(request):
+    baseline = dict(request)
+    baseline.pop(FIELD,None)
+    return m._context(baseline)
+
+@contextmanager
+def branch_overlay(section, opening_hash):
+    require(len(canonical(section))<=MAX_SECTION_BYTES, "review section too large")
+    original = c._request
+    def wrapper(phase,turn,*args,**kwargs):
+        base = original(phase,turn,*args,**kwargs)
+        require(FIELD not in base and turn <= BOUNDARY, "unexpected prior claim review or turn")
+        if turn < BOUNDARY:
+            return base
+        if base["probe_slot"] == 1:
+            require(H(base)==opening_hash, "reconstructed opening request differs")
+        augmented = m._context({**base, FIELD:copy.deepcopy(section)})
+        require(strip_review(augmented)==base, "base evidence changed")
+        candidate = c._correction_request(augmented,f"window:{turn}:decision:{base['probe_slot']}",
+                                          "x"*c._CORRECTION_REASON_CHARS)
+        require(cmp.request_fits(kwargs["agent"],augmented) and cmp.request_fits(kwargs["agent"],candidate),
+                "review packet would crowd out native evidence or correction capacity")
+        return augmented
+    c._request = wrapper
+    try:
+        yield
+    finally:
+        c._request = original
+
+class BranchTape:
+    """Native engine sees two tapes; global ledger only sees novel tail dispatches.
+
+    Prefix uses _Tape.dispatch over immutable snapshot and exact original approval.
+    Tail is real fresh native _Tape under a distinct stage admission, cap 3.
+    No paid marker/claim from prefix ever copied into tail stage.
+    """
+    def __init__(self,snapshot,prefix_approval,tail,opening_hash,section):
+        self.prefix = c._Tape(snapshot,prefix_approval,before_dispatch=forbidden,
+                             strategy_space=cmp.SPACE,matched_evidence_bytes=cmp.MATCHED_BASE_BYTES)
+        self.prefix.consume("campaign_started")
+        self.tail = tail
+        require(snapshot.read('campaign_started')[0]['payload']['identity']=={'fixture':'offline'} and tail.journal.read('campaign_started')[0]['payload']['identity']=={'fixture':'offline'},'public mock-only fixture')
+        self.opening_hash = opening_hash
+        self.section = copy.deepcopy(section)
+        self.approval = prefix_approval  # reporting only: route unchanged; never used for tail reservation
+        self.started = False
+        require(tail.dispatches == 0 and tail.next_kind() is None, "tail must be genuinely fresh")
+        require(all(tail.approval[k] == prefix_approval[k] for k in (
+            "model","model_snapshot","endpoint","input_tokens_per_call","output_tokens_per_call",
+            "input_usd_per_million","output_usd_per_million","seconds_per_call")),
+            "route/limits changed across shared prefix and branch")
+
+    @property
+    def dispatches(self): return self.prefix.dispatches+self.tail.dispatches
+    @property
+    def cost(self): return self.prefix.cost+self.tail.cost
+    @property
+    def tokens(self): return self.prefix.tokens+self.tail.tokens
+    @property
+    def dated_responses(self): return self.prefix.dated_responses+self.tail.dated_responses
+
+    def next_kind(self):
+        return self.prefix.next_kind() if not self.started else self.tail.next_kind()
+
+    def record(self,kind,payload):
+        if not self.started:
+            require(self.prefix.next_kind()==kind, "reconstructed prefix event differs or prefix exhausted early")
+            self.prefix.record(kind,payload)
+        else:
+            self.tail.record(kind,payload)
+
+    def dispatch(self,call_id,request,agent,worker,limit,scratch):
+        turn=request["turn"]
+        require(0<=turn<=BOUNDARY and limit==PREFIX_CAP+TAIL_CAP
+                and call_id.startswith(f"window:{turn}:"), "invalid path cap or call identity")
+        if turn < BOUNDARY:
+            require(not self.started and self.prefix.next_kind()=="reserved"
+                    and FIELD not in request, "attempted unrecorded or augmented prefix dispatch")
+            return self.prefix.dispatch(call_id,request,agent,forbidden,PREFIX_CAP,scratch)
+        require(self.prefix.next_kind() is None and 1<=self.prefix.dispatches<=PREFIX_CAP,
+                "branch before exact prefix exhausted")
+        require(request.get(FIELD)==self.section and cmp.request_fits(agent,request),
+                "invalid native branch review request")
+        if not self.started:
+            require(H(strip_review(request))==self.opening_hash and request["probe_slot"]==1,
+                    "branch opening byte mismatch")
+            self.started=True
+        require(self.tail.dispatches<TAIL_CAP, "branch call cap exceeded")
+        result=self.tail.dispatch(call_id,request,agent,forbidden,TAIL_CAP,scratch)
+        require(result["provider_response_id"] not in self.prefix.provider_ids,
+                "duplicate source provider receipt in paid branch")
+        return result

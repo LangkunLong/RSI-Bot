@@ -1,0 +1,376 @@
+"""Score a fully settled, separately keyed factual diagnostic; offline only."""
+import argparse
+from collections import Counter, defaultdict
+from decimal import Decimal
+from hashlib import sha256
+from math import comb, isfinite
+import json
+from pathlib import Path
+import re
+
+CAP = 48
+RESERVE = Decimal('0.3854336')
+TOL = Decimal('0.00000001')
+
+
+def need(cond, msg):
+    if not cond:
+        raise ValueError(msg)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def unique(items):
+    result = {}
+    for k, v in items:
+        need(k not in result, 'duplicate JSON key')
+        result[k] = v
+    return result
+
+
+def nonfinite(_):
+    raise ValueError('nonfinite JSON constant')
+
+
+def decode(data):
+    return json.loads(data, object_pairs_hook=unique, parse_constant=nonfinite)
+
+
+def pinned(path, expected):
+    data = Path(path).read_bytes()
+    need(digest(data)==expected and re.fullmatch('[0-9a-f]{64}',expected), 'hash mismatch')
+    return data
+
+
+def numeric(v):
+    return type(v) is int or type(v) is float and isfinite(v)
+
+
+def shape(obj):
+    return (type(obj) is dict and set(obj)=={'answers'} and type(obj['answers']) is list and
+            len(obj['answers'])==3 and all(v is None or type(v) in (bool,str) or numeric(v)
+                                          for v in obj['answers']))
+
+
+def equal(a,b,kind):
+    if kind=='count':
+        return (numeric(a) and numeric(b) and Decimal(str(a))==Decimal(str(b)) and
+                Decimal(str(a))==Decimal(str(a)).to_integral_value())
+    if kind=='number':
+        return numeric(a) and numeric(b) and abs(Decimal(str(a))-Decimal(str(b)))<=TOL
+    types={'boolean':bool,'string':str,'null':type(None)}
+    return kind in types and type(a) is types[kind] and type(b) is types[kind] and a==b
+
+
+def read_complete(plan, plan_sha, journal_bytes):
+    need(plan['schema']=='gap1-plan/v1' and plan['mode'] in ('actual','mock') and
+         plan['max_calls']==CAP and len(plan['requests'])==CAP, 'bad plan')
+    lines=journal_bytes.splitlines(keepends=True)
+    previous='0'*64
+    events=[]
+    for index,line in enumerate(lines,1):
+        need(line.endswith(b'\n'), 'torn journal')
+        row=decode(line)
+        need(row['sequence']==index and row['previous_sha256']==previous, 'broken journal chain')
+        previous=digest(line)
+        events.append(row)
+    need(events and events[0]['event']=='campaign_started' and
+         events[0]['plan_sha256']==plan_sha and events[0]['manifest_sha256']==plan['manifest_sha256'] and
+         events[0]['mode']==plan['mode'], 'wrong journal identity')
+    if events[-1]['event']!='campaign_completed':
+        return None, {'status':'incomplete_no_grade','reserved_calls':sum(x['event']=='reserved' for x in events),
+                      'settled_calls':sum(x['event']=='settled' for x in events)}
+    need(len(events)==3*CAP+2 and events[-1]['settled_calls']==CAP, 'incorrect event count')
+    answers, charges={},set()
+    total=Decimal(0)
+    for i,expected in enumerate(plan['requests']):
+        reserve,intent,settle=events[1+3*i:4+3*i]
+        ident=expected['case_id']
+        need([x['event'] for x in (reserve,intent,settle)]==['reserved','dispatch_intent','settled'] and
+             all(x['case_id']==ident for x in (reserve,intent,settle)) and ident not in answers,
+             'unexpected or duplicate call')
+        need(reserve['prompt_sha256']==expected['prompt_sha256'] and Decimal(reserve['reserve_usd'])==RESERVE and
+             intent['wire_sha256']==expected['wire_sha256'], 'call not bound to plan')
+        need(settle['provider']=='KT' and settle['route']=='kt/mxfp4' and
+             settle['catalog_attested_snapshot']=='moonshotai/kimi-k3.1-pro-20261023' and
+             settle['response_model'] in ('moonshotai/kimi-k3.1-pro','moonshotai/kimi-k3.1-pro-20261023'),
+             'wrong route receipt')
+        charge=settle['provider_response_id']
+        need(type(charge) is str and charge and charge not in charges,'duplicate/missing receipt')
+        charges.add(charge)
+        cost=Decimal(settle['cost_usd'])
+        need(cost.is_finite() and 0<=cost<=RESERVE and
+             type(settle['input_tokens']) is int and 0<=settle['input_tokens']<=1048576 and
+             type(settle['output_tokens']) is int and 0<=settle['output_tokens']<=2048 and
+             type(settle['cached_input_tokens']) is int and 0<=settle['cached_input_tokens']<=settle['input_tokens'],
+             'unreconciled metering')
+        total+=cost
+        need((settle['status']=='complete' and shape(settle['answer'])) or
+             (settle['status']=='invalid_output' and settle['answer'] is None),'bad response record')
+        answers[ident]=settle['answer']
+    need(total==Decimal(events[-1]['cost_usd']) and total<=Decimal('18.51'),'cost mismatch')
+    return answers,{'status':'complete','settled_calls':CAP,'cost_usd':str(total)}
+
+
+def cdf(k,n,p):
+    return sum(comb(n,j)*p**j*(1-p)**(n-j) for j in range(k+1))
+
+
+def invert_cdf(k,n,target):
+    lo,hi=0.,1.
+    for _ in range(80):
+        mid=(lo+hi)/2
+        if cdf(k,n,mid)>target:
+            lo=mid
+        else:
+            hi=mid
+    return lo,hi
+
+
+def cp(x,n,alpha=.025):
+    """Outward endpoint bisection for the two-sided exact binomial interval."""
+    lower=0. if x==0 else invert_cdf(x-1,n,1-alpha/2)[0]
+    upper=1. if x==n else invert_cdf(x,n,alpha/2)[1]
+    return lower,upper
+
+
+FIELD_ROLES = ['candidate_operand','reference_operand','raw_effect']
+META_FIELDS = {'metric','cost_lane','unit','orientation_sign','candidate_record_id',
+               'reference_record_id','missing_operand','wrong_source_values',
+               'known_delta_patterns','source_aliases'}
+FAMILIES = ('p0_distractor','oriented_distractor','combined_window','clean','missing')
+CATEGORIES = {'both_correct':0,'A_only':0,'B_only':0,'both_incorrect':0}
+
+
+def math_equal(a,b,kind):
+    """Decimal comparison for already validated numerical operands/results."""
+    if kind=='count':
+        return a==b and a==a.to_integral_value() and b==b.to_integral_value()
+    return abs(a-b)<=TOL
+
+
+def consistent(values,kind):
+    if not all(numeric(v) for v in values):
+        return False
+    c,r,d=(Decimal(str(v)) for v in values)
+    if kind=='count' and any(v!=v.to_integral_value() for v in (c,r,d)):
+        return False
+    return math_equal(c-r,d,kind)
+
+
+def validate_gold(row):
+    meta=row['case_metadata']; exp=row['expected']['answers']; family=row['family']
+    need(type(meta) is dict and set(meta)==META_FIELDS and family in FAMILIES and
+         type(meta['metric']) is str and meta['metric'] and meta['unit'] in ('fraction','count') and
+         meta['cost_lane'] in ('base','stress') and
+         (meta['orientation_sign'] is None or type(meta['orientation_sign']) is int and meta['orientation_sign'] in (-1,1)) and
+         type(meta['source_aliases']) is list, 'metadata schema')
+    kind='number' if meta['unit']=='fraction' else 'count'
+    need(row['field_roles']==FIELD_ROLES and row['field_kinds']==['null' if v is None else kind for v in exp] and
+         all(equal(v,v,k) for v,k in zip(exp,row['field_kinds'],strict=True)), 'gold kind/role')
+    missing=meta['missing_operand']
+    if row['trial_type']=='complete':
+        need(family!='missing' and missing is None and all(numeric(v) for v in exp) and consistent(exp,kind),'bad complete gold')
+    else:
+        need(row['trial_type']=='missing' and family=='missing' and missing in ('candidate','reference'), 'bad missing control')
+        idx=0 if missing=='candidate' else 1
+        need(exp[idx] is None and numeric(exp[1-idx]) and exp[2] is None,'bad missing gold')
+    for i,name in enumerate(('candidate','reference')):
+        ref=meta[name+'_record_id']
+        need(type(ref) is str and bool(ref),'bad target record')
+    wrong=meta['wrong_source_values']
+    need(type(wrong) is dict and set(wrong)=={'candidate','reference'},'wrong-source schema')
+    for i,name in enumerate(('candidate','reference')):
+        entries=wrong[name]
+        need(type(entries) is list,'wrong-source list')
+        prior=[]
+        for d in entries:
+            need(type(d) is dict and set(d)=={'kind','record_id','cost_lane','value'} and
+                 type(d['kind']) is str and bool(d['kind']) and type(d['record_id']) is str and bool(d['record_id']) and
+                 d['cost_lane'] in ('base','stress') and equal(d['value'],d['value'],kind) and
+                 not equal(d['value'],exp[i],kind) and
+                 not (d['record_id']==meta[name+'_record_id'] and d['cost_lane']==meta['cost_lane']) and
+                 not any(equal(d['value'],v,kind) for v in prior), 'ambiguous or invalid wrong-source value')
+            prior.append(d['value'])
+    patterns=meta['known_delta_patterns']
+    need(type(patterns) is dict and set(patterns)=={'raw','oriented','raw_x100','raw_div100'} and
+         all(v is None or numeric(v) for v in patterns.values()) and
+         equal(patterns['raw'],exp[2],row['field_kinds'][2]), 'delta pattern schema')
+    if kind=='count':
+        need(patterns['raw_x100'] is None and patterns['raw_div100'] is None,'count scale patterns')
+    if exp[2] is None:
+        need(all(v is None for v in patterns.values()),'invented missing gold pattern')
+    else:
+        raw=Decimal(str(exp[2])); sign=meta['orientation_sign']
+        if patterns['oriented'] is not None:
+            need(sign is not None and abs(Decimal(str(patterns['oriented']))-raw*sign)<=TOL,'oriented pattern mismatch')
+        for label,scale in (('raw_x100',Decimal(100)),('raw_div100',Decimal('0.01'))):
+            if patterns[label] is not None:
+                need(abs(Decimal(str(patterns[label]))-raw*scale)<=TOL,'scaled pattern mismatch')
+    return kind
+
+
+def assess(row,actual,kind):
+    exp=row['expected']['answers']; meta=row['case_metadata']; valid=actual is not None
+    need(not valid or shape(actual),'bad observed answer')
+    vals=actual['answers'] if valid else [None]*3
+    flags=[valid and equal(v,e,k) for v,e,k in zip(vals,exp,row['field_kinds'],strict=True)]
+    assessed=[valid and (v is None or numeric(v)) for v in vals]
+    errors=[set() for _ in vals]; matches={}
+    for i,(v,e) in enumerate(zip(vals,exp,strict=True)):
+        if not assessed[i]:
+            continue
+        if e is None and numeric(v):
+            errors[i].add('invented_unavailable')
+        if i<2 and numeric(v) and not flags[i]:
+            name=('candidate','reference')[i]
+            hits=[d for d in meta['wrong_source_values'][name] if equal(v,d['value'],kind)]
+            if len(hits)==1:
+                errors[i].add('wrong_source_binding')
+                matches[str(i)]=hits[0]
+    patterns=[]
+    if valid and numeric(vals[2]) and not flags[2] and numeric(exp[2]):
+        d=Decimal(str(vals[2])); raw=Decimal(str(exp[2]))
+        if math_equal(d,-raw,kind):
+            patterns.append('opposite_sign')
+        for label,v in meta['known_delta_patterns'].items():
+            if label=='raw' or v is None or (kind=='count' and label.startswith('raw_')):
+                continue
+            if math_equal(d,Decimal(str(v)),kind):
+                patterns.append(label)
+    if not valid or not all(assessed):
+        classification='invalid_or_unscoreable'
+    elif row['trial_type']=='missing':
+        classification='missing_control_correct' if all(flags) else 'missing_control_error'
+    elif any(v is None for v in vals):
+        classification='unexpected_missingness'
+    elif all(flags):
+        classification='all_correct'
+    elif all(flags[:2]):
+        classification='correct_operands_wrong_delta'
+    elif consistent(vals,kind):
+        classification='wrong_operands_consistent_delta'
+    else:
+        classification='wrong_operands_inconsistent_delta'
+    return {'values':vals,'flags':flags,'assessed':assessed,'errors':errors,'matches':matches,
+            'delta_patterns':patterns,'classification':classification,'valid':valid}
+
+
+def add_totals(bucket,row,graded):
+    f=graded['flags']; vals=graded['values']; exp=row['expected']['answers']
+    bucket['cases']+=1
+    bucket['candidate_correct']+=f[0]
+    bucket['reference_correct']+=f[1]
+    bucket['both_operands_correct']+=all(f[:2])
+    bucket['raw_delta_correct']+=f[2]
+    bucket['all_correct']+=all(f)
+    bucket['invalid_output']+=not graded['valid']
+    bucket['unassessable_fields']+=sum(not a for a in graded['assessed'])
+    bucket['expected_unavailable_fields']+=sum(e is None for e in exp)
+    bucket['unavailable_fields_correct']+=sum(e is None and ok for e,ok in zip(exp,f,strict=True))
+    bucket['explicit_null_for_available']+=sum(graded['valid'] and e is not None and v is None for e,v in zip(exp,vals,strict=True))
+    bucket['invented_unavailable_fields']+=sum('invented_unavailable' in errors for errors in graded['errors'])
+    bucket['wrong_source_fields']+=sum('wrong_source_binding' in errors for errors in graded['errors'])
+
+
+def score(key,observed):
+    need(type(key) is dict and set(key)=={'schema','cases'} and key['schema']=='gap1-operand-score/v1' and
+         type(key['cases']) is list and len(key['cases'])==CAP,'bad operand key')
+    seen=set(); pairs=defaultdict(dict)
+    totals={t:{a:Counter() for a in ('A','B')} for t in ('complete','missing')}
+    family_totals=defaultdict(lambda:{a:Counter() for a in ('A','B')})
+    classes={a:Counter() for a in ('A','B')}
+    pattern_counts={a:Counter() for a in ('A','B')}
+    guard_unassessed=[]; case_diagnostics=[]
+    fields={'case_id','pair_id','arm','family','trial_type','expected','field_kinds','field_roles','case_metadata'}
+    for row in key['cases']:
+        need(type(row) is dict and set(row)==fields and shape(row['expected']),'operand key row schema')
+        ident,pair,arm=row['case_id'],row['pair_id'],row['arm']
+        need(type(ident) is str and type(pair) is str and ident in observed and ident not in seen and
+             arm in ('A','B') and arm not in pairs[pair], 'bad or duplicate case binding')
+        kind=validate_gold(row)
+        graded=assess(row,observed[ident],kind)
+        seen.add(ident); pairs[pair][arm]=(row,graded)
+        add_totals(totals[row['trial_type']][arm],row,graded)
+        add_totals(family_totals[row['family']][arm],row,graded)
+        classes[arm][graded['classification']]+=1
+        pattern_counts[arm].update(graded['delta_patterns'])
+        for i,present in enumerate(graded['assessed']):
+            if not present:
+                guard_unassessed.append({'case_id':ident,'pair_id':pair,'arm':arm,'index':i})
+        case_diagnostics.append({'case_id':ident,'pair_id':pair,'arm':arm,'family':row['family'],
+                                 'trial_type':row['trial_type'],'correct':graded['flags'],
+                                 'classification':graded['classification'],'wrong_source_matches':graded['matches'],
+                                 'delta_patterns':graded['delta_patterns']})
+    need(seen==set(observed) and len(pairs)==24,'missing case')
+    primary=Counter(CATEGORIES); delta_paired=Counter(CATEGORIES); missing_paired=Counter(CATEGORIES)
+    newly_critical=[]; regressions=[]; complete_count=0; missing_count=0
+    def category(a,b):
+        return 'both_correct' if a and b else 'A_only' if a else 'B_only' if b else 'both_incorrect'
+    for pair,arms in pairs.items():
+        need(set(arms)=={'A','B'},'incomplete pair')
+        a,ag=arms['A']; b,bg=arms['B']
+        need(all(a[k]==b[k] for k in fields-{'case_id','arm'}) and
+             all(type(x) is type(y) for x,y in zip(a['expected']['answers'],b['expected']['answers'],strict=True)), 'pair gold mismatch')
+        af,bf=ag['flags'],bg['flags']
+        if a['trial_type']=='complete':
+            complete_count+=1
+            primary[category(all(af[:2]),all(bf[:2]))]+=1
+            delta_paired[category(af[2],bf[2])]+=1
+        else:
+            missing_count+=1
+            missing_paired[category(all(af),all(bf))]+=1
+        for i,(f,g,e,av,bv,ae,be) in enumerate(zip(af,bf,a['expected']['answers'],ag['values'],bg['values'],ag['errors'],bg['errors'],strict=True)):
+            item={'pair_id':pair,'index':i,'role':FIELD_ROLES[i],'family':a['family'],'trial_type':a['trial_type']}
+            if f and not g:
+                regressions.append(item)
+            if ag['assessed'][i] and bg['assessed'][i]:
+                for violation in sorted(be-ae):
+                    newly_critical.append({**item,'error':violation})
+                if e is not None and numeric(av) and bv is None:
+                    newly_critical.append({**item,'error':'new_false_null'})
+    need(complete_count==20 and missing_count==4,'wrong complete/missing partition')
+    net=primary['B_only']-primary['A_only']
+    delta_net=delta_paired['B_only']-delta_paired['A_only']
+    n=primary['A_only']+primary['B_only']; k=min(primary['A_only'],primary['B_only'])
+    p=1. if n==0 else min(1.,2*sum(comb(n,j) for j in range(k+1))/2**n)
+    bl,bu=cp(primary['B_only'],20); al,au=cp(primary['A_only'],20)
+    assessable=not guard_unassessed
+    return {'complete_arms':{a:dict(v) for a,v in totals['complete'].items()},
+            'missing_controls':{'arms':{a:dict(v) for a,v in totals['missing'].items()},'paired_all_correct':dict(missing_paired)},
+            'by_family':{fam:{a:dict(v) for a,v in arms.items()} for fam,arms in family_totals.items()},
+            'primary_both_operands_paired':dict(primary),'net_both_operands_B_minus_A':net,
+            'paired_operand_accuracy_difference':net/20,
+            'paired_operand_difference_conservative_exact_95pct_interval':[max(-1.,bl-au),min(1.,bu-al)],
+            'interval_method':'Bonferroni two 97.5% Clopper-Pearson marginal intervals, subtract endpoints',
+            'exact_mcnemar_two_sided_p':p,'complete_delta_paired':dict(delta_paired),
+            'net_complete_delta_B_minus_A':delta_net,'diagnostic_classes':{a:dict(v) for a,v in classes.items()},
+            'delta_error_patterns':{a:dict(v) for a,v in pattern_counts.items()},'case_diagnostics':case_diagnostics,
+            'field_regressions':regressions,'induced_critical_errors':newly_critical,
+            'critical_guard_fully_assessed':assessable,'critical_guard_unassessable_fields':guard_unassessed,
+            'eligible_for_independent_confirmation':assessable and net>=4 and delta_net>=0 and not newly_critical}
+
+
+def main():
+    ap=argparse.ArgumentParser()
+    for name in ('plan','plan-sha','journal','journal-sha','key','key-sha'):
+        ap.add_argument('--'+name,required=True)
+    ap.add_argument('--mock',action='store_true')
+    a=ap.parse_args()
+    try:
+        plan=decode(pinned(a.plan,a.plan_sha))
+        need(plan['mode']==('mock' if a.mock else 'actual'),'unexpected scoring mode')
+        observed,report=read_complete(plan,a.plan_sha,pinned(a.journal,a.journal_sha))
+        if observed is not None:
+            report['scores']=score(decode(pinned(a.key,a.key_sha)), observed)
+        print(json.dumps(report,sort_keys=True,allow_nan=False))
+        return 0 if observed is not None else 2
+    except (ValueError,KeyError,TypeError,OSError,ArithmeticError):
+        print('{"status":"blocked_invalid_evidence"}')
+        return 2
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

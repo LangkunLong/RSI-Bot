@@ -1,0 +1,119 @@
+from correction_replay import *
+from correction_worlds import assemble
+from scripts.recurrent_dev import R0
+from core.recurrent_stage import limit as original_limit
+from core.price_volume_model import _shared_payload, _openrouter_schema
+from decimal import Decimal
+
+class Journal:
+    def __init__(self):
+        self.rows=[]
+        self.append("campaign_started",{"schema_version":1,"identity":{"fixture":"offline"}})
+    def append(self,k,p):
+        self.rows.append({"sequence":len(self.rows)+1,"event_type":k,"payload":json.loads(canonical(p))})
+    def read(self,k=None):
+        return [x for x in json.loads(canonical(self.rows)) if k is None or x["event_type"]==k]
+    def find(self,k,f,v):
+        return [x for x in self.read(k) if x["payload"].get(f)==v]
+
+class Capture(c._Tape):
+    # Synthetic responses only. Does not invoke real transport.
+    def __init__(self,stage,cap):
+        a=original_limit(False)
+        a.update(total_tokens=1050624*cap,total_worker_seconds=90*cap,total_usd=str(Decimal("0.3854336")*cap))
+        super().__init__(Journal(),a,strategy_space=cmp.SPACE,matched_evidence_bytes=cmp.MATCHED_BASE_BYTES)
+        self.consume("campaign_started")
+        self.stage,self.cap,self.requests=stage,cap,[]
+    def dispatch(self,call,request,agent,worker,limit,scratch):
+        require(self.dispatches<self.cap and self.dispatches<limit,"mock cap")
+        self.requests.append(copy.deepcopy(request))
+        res={"call_id":call,"request_sha256":H(request)}
+        budget=budget_reservation(self.approval,self.dispatches)
+        self.journal.append("reserved",res)
+        self.journal.append("dispatch_intent",dict(res,request=request,agent=agent,agent_hash=m.agent_hash(agent),
+                                                  model=self.approval["model"],reasoning_effort="medium",budget_reservation=budget))
+        slot=request["probe_slot"]
+        fb=request["sequential_feedback"]
+        ev=request["evidence_ids"][:1]
+        if fb and fb["evidence_id"] not in ev: ev.append(fb["evidence_id"])
+        if slot in (1,2):
+            decision={"action":"PROBE","parent_policy_hash":request["incumbent_policy_hash"],
+                      "changes":{"exit_sessions":5 if slot==1 else 20},"decision_impact":"Mock exercise both probe slots."}
+        else:
+            decision={"action":"KEEP","policy_hash":request["incumbent_policy_hash"]}
+        response={"context_sha256":request["context_sha256"],"evidence_ids":ev,
+                  "prediction":{"rationale":"Synthetic fixture, never a factual grade.",
+                                "metric":"cagr","direction":"increase","minimum_effect":0.001 if slot else 0,
+                                "prior_verdict":None if not fb else fb["hypothesis_outcome"]["verdict"]},
+                  "decision":decision}
+        if request["phase"]=="continuous_commit":
+            response={**{k:v for k,v in response.items() if k!="decision"},**decision}
+        result={"status":"complete","response":response,"usage":{"input_tokens":10,"output_tokens":10},
+                "provider":"KT","route":self.approval["endpoint"],"catalog_attested_snapshot":self.approval["model_snapshot"],
+                "response_model":self.approval["model"],"provider_cost_usd":"0",
+                "provider_response_id":f"fixture:{self.stage}:{call}","elapsed_seconds":0}
+        self.journal.append("worker_settled",dict(call_id=call,result=result))
+        self._meter(result,budget)
+        self.record("continuous_worker_receipt",dict(call_id=call,result_sha256=H(result)))
+        return result
+
+worlds,reveals,_=assemble()
+counts=[]
+seals=[]
+def fail_expected(fn):
+    try: fn()
+    except m.CampaignBlocked: return
+    raise AssertionError("expected fail closed")
+for name in worlds:
+    warm,windows=worlds[name]
+    source=Capture(name+"-prefix",6)
+    plan=c.plan_composable_replay(warm,windows,R0)
+    plan.update(mode=c.NATIVE_COMPOSABLE_MODE,matched_evidence_bytes=cmp.MATCHED_BASE_BYTES,grammar_request_bytes=cmp.EXTRA_GRAMMAR_BYTES)
+    plan.pop("plan_sha256")
+    plan["plan_sha256"]=H(plan)
+    try:
+        with intercept_prefix():
+            c._run(source,plan,windows,warm,R0.agent,reveals[name],forbidden,None)
+    except PrefixReady as ready:
+        opening=ready.request; opening_hash=ready.request_sha256
+    else: raise AssertionError("prefix reached final")
+    assert source.dispatches==6 and all(q["turn"]<2 for q in source.requests)
+    snap=PrefixSnapshot(source.journal.read())
+    source_hash=snap.sha256
+    common={"quote":"Mock fixture, not a real observed error.","bound_receipt":H(source.journal.read("continuous_settled")[-1]["payload"])}
+    sections=balanced_sections(common,"Source receipt provided; no judgment.","Mock factual check, not a live assessment.")
+    assert len(canonical(sections[0]))==len(canonical(sections[1]))
+    tails=[]
+    for idx,section in enumerate(sections):
+        tail=Capture(f"{name}-branch{idx}",3)
+        branch=BranchTape(snap,source.approval,tail,opening_hash,section)
+        with branch_overlay(section,opening_hash):
+            result=c._run(branch,plan,windows,warm,R0.agent,reveals[name],forbidden,None)
+        assert branch.prefix.dispatches==6 and tail.dispatches==3 and branch.dispatches==9
+        assert snap.sha256==source_hash
+        assert result["metering"]["settled_dispatches"]==9
+        assert all(r["turn"]==2 and r[FIELD]==section for r in tail.requests)
+        assert strip_review(tail.requests[0])==opening
+        fail_expected(lambda: branch.dispatch("window:2:choice",tail.requests[-1],R0.agent,forbidden,9,None))
+        tails.append(tail)
+    for a,b in zip(tails[0].requests,tails[1].requests,strict=True):
+        assert strip_review(a)==strip_review(b)
+        sa,sb=copy.deepcopy(_openrouter_schema(a)),copy.deepcopy(_openrouter_schema(b))
+        assert sa["properties"]["context_sha256"]["enum"]==[a["context_sha256"]] and sb["properties"]["context_sha256"]["enum"]==[b["context_sha256"]]
+        sa["properties"]["context_sha256"]["enum"]=sb["properties"]["context_sha256"]["enum"]=["normalized"]
+        assert sa==sb
+        assert len(canonical(a))==len(canonical(b))
+        wa=_shared_payload(R0.agent,a,tails[0].approval,"medium",revision=None)
+        wb=_shared_payload(R0.agent,b,tails[1].approval,"medium",revision=None)
+        wa["messages"][1]["content"]=canonical({"agent":R0.agent,"request":strip_review(a)}).decode()
+        wb["messages"][1]["content"]=canonical({"agent":R0.agent,"request":strip_review(b)}).decode()
+        wa['response_format']['json_schema']['schema']=sa
+        wb['response_format']['json_schema']['schema']=sb
+        assert wa==wb
+    corrupted=source.journal.read(); corrupted.pop()
+    fail_expected(lambda: PrefixSnapshot(corrupted))
+    counts.append((source.dispatches,*[t.dispatches for t in tails]))
+    seals.append((name,source_hash,opening_hash))
+    print(name,counts[-1],seals[-1],flush=True)
+assert sum(sum(x) for x in counts)==GLOBAL_CAP
+print("PASS actual engine deterministic prefix replay + identical normalized native wires, all 24 synthetic stage slots, zero transport calls.")
